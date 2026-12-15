@@ -15,14 +15,26 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from sqlite_util import sqlite_immediate
+
 
 _LOCK = threading.Lock()
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _connect(db_path: Path):
+    return sqlite_immediate(db_path)
+
+
+def _upsert_user_on_conn(conn: sqlite3.Connection, user_id: str, credits: int) -> None:
+    now_ts = int(time.time())
+    conn.execute(
+        """
+        INSERT INTO users (user_id, credits, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET updated_at=excluded.updated_at
+        """,
+        (user_id, max(credits, 0), now_ts, now_ts),
+    )
 
 
 def init_billing(db_path: Path) -> None:
@@ -77,16 +89,8 @@ def init_billing(db_path: Path) -> None:
 
 
 def _upsert_user(db_path: Path, user_id: str, credits: int) -> None:
-    now_ts = int(time.time())
     with _connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO users (user_id, credits, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET updated_at=excluded.updated_at
-            """,
-            (user_id, max(credits, 0), now_ts, now_ts),
-        )
+        _upsert_user_on_conn(conn, user_id, credits)
 
 
 def ensure_user(db_path: Path, user_id: str, default_credits: int = 0) -> None:
@@ -593,7 +597,7 @@ def apply_payment_credits_if_needed(
                 raise ValueError("payment_id не найден")
             p = dict(row)
             user_id = str(p["user_id"])
-            _upsert_user(db_path, user_id, 0)
+            _upsert_user_on_conn(conn, user_id, 0)
 
             user_row = conn.execute(
                 "SELECT credits FROM users WHERE user_id = ?",
