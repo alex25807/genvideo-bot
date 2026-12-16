@@ -13,15 +13,19 @@ from billing import (
 
 
 class BillingCostTests(unittest.TestCase):
-    def test_sora_costs(self) -> None:
+    def test_duration_costs(self) -> None:
+        self.assertEqual(generation_credit_cost(4, "google/veo-3.1-fast", "veo"), 1)
+        self.assertEqual(generation_credit_cost(6, "google/veo-3.1-fast", "veo"), 2)
+        self.assertEqual(generation_credit_cost(8, "google/veo-3.1-fast", "veo"), 2)
+
+    def test_legacy_sora_ids_same_table(self) -> None:
         self.assertEqual(generation_credit_cost(4, "sora-2", "sora"), 1)
         self.assertEqual(generation_credit_cost(8, "sora-2", "sora"), 2)
-        self.assertEqual(generation_credit_cost(12, "sora-2-pro", "sora"), 6)
+        self.assertEqual(generation_credit_cost(12, "sora-2-pro", "sora"), 3)
 
-    def test_veo_costs(self) -> None:
-        self.assertEqual(generation_credit_cost(4, "veo-3.1-generate-preview", "veo"), 1)
-        self.assertEqual(generation_credit_cost(6, "veo-3.1-generate-preview", "veo"), 2)
-        self.assertEqual(generation_credit_cost(8, "veo-3.1-generate-preview", "veo"), 2)
+    def test_no_pro_multiplier(self) -> None:
+        self.assertEqual(generation_credit_cost(8, "sora-2-pro", "sora"), 2)
+        self.assertEqual(generation_credit_cost(8, "google/veo-3.1-fast", "veo"), 2)
 
 
 class BillingPaymentSafetyTests(unittest.TestCase):

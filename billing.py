@@ -349,17 +349,14 @@ def consume_trial_generation(
             return True, max(remaining - 1, 0)
 
 
-def generation_credit_cost(seconds: int, model: str, provider: str = "sora") -> int:
-    provider = (provider or "sora").strip().lower()
+def generation_credit_cost(seconds: int, model: str, provider: str = "veo") -> int:
+    """1 кредит ≈ 4 секунды 720p без звука. 6с округляем вверх до 2 кредитов."""
+    del model, provider
     sec = int(seconds)
-
-    if provider == "veo":
-        seconds_mult = {4: 1, 6: 2, 8: 2}.get(sec, 1)
-        return max(seconds_mult, 1)
-
-    seconds_mult = {4: 1, 8: 2, 12: 3}.get(sec, 1)
-    model_mult = 2 if model == "sora-2-pro" else 1
-    return max(seconds_mult * model_mult, 1)
+    seconds_mult = {4: 1, 6: 2, 8: 2}.get(sec)
+    if seconds_mult is None:
+        return max((sec + 3) // 4, 1)
+    return max(seconds_mult, 1)
 
 
 def create_payment(

@@ -1,5 +1,5 @@
 """
-Flask-веб интерфейс для генерации видео через ProxyAPI + Sora.
+Flask-веб интерфейс для генерации видео через ProxyAPI + Veo 3.1 Fast.
 
 Роуты:
 - GET  /                     -> HTML интерфейс
@@ -58,6 +58,7 @@ from services import (
     validate_generation_params,
 )
 from sora_client import SoraError
+from veo_client import resolve_video_model
 
 load_dotenv()
 
@@ -373,7 +374,7 @@ def _db_upsert_task(task_id: str, task: dict) -> None:
             (
                 task_id,
                 task.get("user_id"),
-                task.get("provider", "sora"),
+                task.get("provider", "veo"),
                 task.get("prompt"),
                 task.get("seconds"),
                 task.get("model"),
@@ -796,7 +797,7 @@ def _try_reconcile_task(task_id: str, task: dict) -> dict:
     if not video_id:
         return task
 
-    provider_name = (task.get("provider") or "sora").strip().lower() or "sora"
+    provider_name = (task.get("provider") or "veo").strip().lower() or "veo"
     file_path_raw = task.get("file_path") or ""
     if not file_path_raw:
         return task
@@ -975,6 +976,9 @@ def _worker_generate(
         orchestrator.download_result(provider_name=provider_name, job=job, output_path=str(output_path))
         _set_task(task_id, status="completed", progress=100, file_ready=True)
 
+    except TimeoutError as exc:
+        _refund_task_credits(task_id, reason="web_generation_refund_timeout")
+        _set_task(task_id, status="failed", error=str(exc), progress=0)
     except Exception as exc:
         _refund_task_credits(task_id, reason="web_generation_refund_worker_error")
         _set_task(task_id, status="failed", error=str(exc), progress=0)
@@ -1221,9 +1225,9 @@ def generate():
     except ValueError:
         return jsonify({"error": "seconds должен быть числом"}), 400
 
-    model = payload.get("model", "sora-2")
+    model = resolve_video_model(payload.get("model"))
     size = payload.get("size", "1280x720")
-    provider = normalize_provider(payload.get("provider"), default_provider="sora")
+    provider = normalize_provider(payload.get("provider"), default_provider="veo")
     reference_image_type = (payload.get("input_reference_type") or "asset").strip().lower()
     remix_source_video_id = (payload.get("remix_source_video_id") or "").strip()
     try:
@@ -1266,14 +1270,6 @@ def generate():
                     )
                 }
             ), 400
-        if provider == "veo":
-            if seconds != 8:
-                return jsonify({"error": "Для Veo referenceImages требуется seconds=8"}), 400
-            if size != "1280x720":
-                return jsonify({"error": "Для Veo referenceImages требуется size=1280x720"}), 400
-            if reference_image_type == "style" and input_references_count != 1:
-                return jsonify({"error": "Для Veo referenceType=style нужно ровно 1 изображение"}), 400
-
     client_token = (
         request.headers.get("X-Client-Token")
         or payload.get("client_token")
@@ -1444,7 +1440,7 @@ def providers():
                 "is_stub": bool(caps.is_stub),
                 "stub_message": stub_provider_message(name) if caps.is_stub else "",
             }
-        return jsonify({"default_provider": "sora", "providers": out})
+        return jsonify({"default_provider": "veo", "providers": out})
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
@@ -1833,7 +1829,7 @@ def status(task_id: str):
 
     response = {
         "task_id": task_id,
-        "provider": task.get("provider", "sora"),
+        "provider": task.get("provider", "veo"),
         "status": task.get("status"),
         "progress": task.get("progress", 0),
         "error": task.get("error"),

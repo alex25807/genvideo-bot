@@ -31,7 +31,7 @@ def make_telegram_progress_callback(
     min_step: int = 5,
 ) -> Callable[[int, str], None]:
     """
-    Возвращает callback(progress, status) для SoraClient/main.py.
+    Возвращает callback(progress, status) для VeoClient/main.py.
 
     sender: функция отправки текста в Telegram.
             Например, lambda text: bot.send_message(chat_id=..., text=text)

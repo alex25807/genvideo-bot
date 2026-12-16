@@ -1,5 +1,5 @@
 """
-Telegram-бот для генерации видео через ProxyAPI + SORA.
+Telegram-бот для генерации видео через ProxyAPI + Veo 3.1 Fast.
 
 Как использовать:
 1) Заполнить .env:
@@ -54,6 +54,7 @@ from services import (
 )
 from sora_client import SoraClient, SoraError
 from telegram_integration import make_telegram_progress_callback
+from veo_client import resolve_video_model
 
 load_dotenv()
 
@@ -231,7 +232,7 @@ def build_help() -> str:
         "/myid — показать chat_id\n"
         "/admin [chat_id] — админ-панель кредитов\n"
         "/set_web_token <chat_id> <token> — привязать web токен к пользователю\n"
-        "/remix <source_video_id> <prompt> — сделать ремикс завершенного видео\n"
+        "/remix — ремикс текущей моделью не поддерживается\n"
         "/refs — показать текущие reference images в черновике\n"
         "/clearrefs — очистить reference images в черновике\n"
         "/status — текущие параметры\n"
@@ -254,15 +255,13 @@ def build_welcome() -> str:
     )
 
 
-def control_keyboard(show_retry_sora: bool = False) -> dict:
+def control_keyboard() -> dict:
     rows = [
         [
             {"text": "Повторить", "callback_data": "retry_last_generation"},
             {"text": "Отменить", "callback_data": "cancel_generation"},
         ]
     ]
-    if show_retry_sora:
-        rows.append([{"text": "🔁 Повторить в Sora", "callback_data": "retry_in_sora"}])
     return {"inline_keyboard": rows}
 
 
@@ -327,16 +326,14 @@ def compact_generation_error(err: Exception | str, max_len: int = 600) -> str:
     text = str(err or "").strip()
     low = text.lower()
 
-    if "service_disabled" in low and "generativelanguage.googleapis.com" in low:
-        return (
-            "Veo временно недоступен у провайдера (Generative Language API disabled). "
-            "Попробуй позже или переключись на Sora."
-        )
+    if "превышено время ожидания" in low or "timeout" in low:
+        return "Генерация заняла слишком много времени и была остановлена. Кредиты вернутся, если списание уже было."
+    if any(token in low for token in ("moderat", "safety", "policy", "blocked", "prohibited", "nsfw")):
+        return "Запрос отклонён модерацией. Измените описание и попробуйте снова."
+    if "service_disabled" in low or "generativelanguage.googleapis.com" in low:
+        return "Сервис генерации временно недоступен у провайдера. Попробуйте позже."
     if "api_key_invalid" in low or "api key not valid" in low:
-        return (
-            "Veo временно недоступен: upstream отклонил ключ при скачивании результата. "
-            "Попробуй позже или переключись на Sora."
-        )
+        return "Провайдер отклонил ключ API. Проверьте PROXYAPI_KEY."
 
     if len(text) > max_len:
         return text[:max_len].rstrip() + " ...[сообщение сокращено]"
@@ -397,23 +394,16 @@ def payment_status_label_ru(status: str | None) -> str:
 
 def estimate_generation_cost_rub(
     settings: dict,
-    rate_sora2: float,
-    rate_sora2_pro: float,
     rate_veo31: float,
 ) -> float:
-    provider = settings.get("provider", "sora")
     seconds = int(settings.get("seconds", 4))
-    model = settings.get("model", "sora-2")
-    if provider == "veo":
-        return max(seconds * rate_veo31, 0.0)
-    rate = rate_sora2_pro if model == "sora-2-pro" else rate_sora2
-    return max(seconds * rate, 0.0)
+    return max(seconds * rate_veo31, 0.0)
 
 
 def generation_credit_cost(settings: dict) -> int:
     seconds = int(settings.get("seconds", 4))
-    model = settings.get("model", "sora-2")
-    provider = settings.get("provider", "sora")
+    model = settings.get("model", resolve_video_model())
+    provider = settings.get("provider", "veo")
     return billing_generation_credit_cost(seconds=seconds, model=model, provider=provider)
 
 
@@ -425,7 +415,7 @@ def settings_text(draft: dict, credits_balance: int) -> str:
     return (
         "Проверь параметры перед генерацией:\n\n"
         f"Prompt:\n{preview}\n\n"
-        f"provider: {draft.get('provider', 'sora')}\n"
+        f"provider: {draft.get('provider', 'veo')}\n"
         f"reference_type: {draft.get('reference_image_type', 'asset')}\n"
         f"reference_images: {refs_count}\n"
         f"seconds: {draft['seconds']}\n"
@@ -444,7 +434,7 @@ def settings_keyboard(
     def mark(value: str, current: str) -> str:
         return "✅" if value == current else "▫️"
 
-    current_provider = normalize_provider(draft.get("provider"), default_provider="sora")
+    current_provider = normalize_provider(draft.get("provider"), default_provider="veo")
     caps = provider_caps.get(current_provider) or next(iter(provider_caps.values()))
     allowed_seconds = tuple(caps.allowed_seconds)
     allowed_models = tuple(caps.allowed_models)
@@ -460,7 +450,7 @@ def settings_keyboard(
     ]
     provider_buttons = [
         {
-            "text": f"{mark(v, draft.get('provider', 'sora'))} {v}",
+            "text": f"{mark(v, draft.get('provider', 'veo'))} {v}",
             "callback_data": f"cfg:set:provider:{v}",
         }
         for v in provider_names
@@ -541,7 +531,7 @@ def main() -> None:
 
     # Настройки по умолчанию можно переопределить в .env
     default_seconds = int(os.getenv("DEFAULT_SECONDS", "4"))
-    default_model = os.getenv("DEFAULT_MODEL", "sora-2")
+    default_model = resolve_video_model(os.getenv("DEFAULT_MODEL") or os.getenv("PROXYAPI_VIDEO_MODEL"))
     default_size = os.getenv("DEFAULT_SIZE", "1280x720")
     poll_interval = float(os.getenv("POLL_INTERVAL", "3"))
     upload_timeout_sec = int(os.getenv("TELEGRAM_UPLOAD_TIMEOUT", "600"))
@@ -549,9 +539,11 @@ def main() -> None:
     if upload_mode not in {"video", "document", "auto"}:
         upload_mode = "auto"
     upload_document_threshold_mb = int(os.getenv("TELEGRAM_UPLOAD_DOCUMENT_THRESHOLD_MB", "8"))
-    rate_sora2 = float(os.getenv("SORA2_PRICE_PER_SECOND_RUB", "20"))
-    rate_sora2_pro = float(os.getenv("SORA2_PRO_PRICE_PER_SECOND_RUB", "30"))
-    rate_veo31 = float(os.getenv("VEO31_PRICE_PER_SECOND_RUB", "25"))
+    rate_veo31 = float(
+        os.getenv("VEO31_PRICE_PER_SECOND_RUB")
+        or os.getenv("SORA2_PRICE_PER_SECOND_RUB")
+        or "11.58"
+    )
     trial_enabled = (os.getenv("TRIAL_ENABLED") or "0").strip().lower() in {"1", "true", "yes", "on"}
     trial_free_generations = int(os.getenv("TRIAL_FREE_GENERATIONS", "3"))
     billing_db_path = Path(os.getenv("BILLING_DB_PATH", os.getenv("CREDITS_DB_PATH", "billing.db")))
@@ -578,11 +570,9 @@ def main() -> None:
     tbank_provider_name = "tbank"
     mock_provider_name = "mock"
 
-    default_provider = "sora"
+    default_provider = "veo"
     orchestrator = build_orchestrator(
         api_key=api_key,
-        sora2_price_per_second_rub=rate_sora2,
-        sora2_pro_price_per_second_rub=rate_sora2_pro,
         veo31_price_per_second_rub=rate_veo31,
     )
     provider_caps = list_provider_capabilities(orchestrator)
@@ -767,9 +757,9 @@ def main() -> None:
                 trial_limit=trial_free_generations,
                 reason="trial_generation_consume",
                 meta={
-                    "provider": settings.get("provider", "sora"),
+                    "provider": settings.get("provider", "veo"),
                     "seconds": int(settings.get("seconds", 4)),
-                    "model": str(settings.get("model", "sora-2")),
+                    "model": str(settings.get("model", default_model)),
                     "size": str(settings.get("size", "1280x720")),
                     "source": "telegram",
                 },
@@ -784,9 +774,9 @@ def main() -> None:
             default_credits=default_new_chat_credits,
             reason="telegram_generation_consume",
             meta={
-                "provider": settings.get("provider", "sora"),
+                "provider": settings.get("provider", "veo"),
                 "seconds": int(settings.get("seconds", 4)),
-                "model": str(settings.get("model", "sora-2")),
+                "model": str(settings.get("model", default_model)),
                 "size": str(settings.get("size", "1280x720")),
                 "source": "telegram",
             },
@@ -863,9 +853,9 @@ def main() -> None:
 
         seconds = int(settings.get("seconds", default_seconds))
         if seconds not in caps.allowed_seconds:
-            seconds = int(caps.allowed_seconds[0])
+            seconds = min(caps.allowed_seconds, key=lambda item: abs(item - seconds))
 
-        model = str(settings.get("model", default_model))
+        model = resolve_video_model(str(settings.get("model", default_model)))
         if model not in caps.allowed_models:
             model = str(caps.allowed_models[0])
 
@@ -1017,7 +1007,7 @@ def main() -> None:
             tg.send_message(chat_id, "Сначала отправь prompt текстом, затем отправь фото.")
             return
         settings = sanitize_settings(draft)
-        provider = settings.get("provider", "sora")
+        provider = settings.get("provider", "veo")
         caps = provider_caps.get(provider) or provider_caps[default_provider]
         if not caps.supports_reference_images:
             tg.send_message(
@@ -1087,7 +1077,7 @@ def main() -> None:
             refs = list(draft_reference_paths.get(chat_id, []))
         names = [Path(p).name for p in refs]
         lines = [
-            f"provider={settings.get('provider', 'sora')}",
+            f"provider={settings.get('provider', 'veo')}",
             f"reference_type={ref_type}",
             f"reference_images={len(refs)}",
         ]
@@ -1130,8 +1120,6 @@ def main() -> None:
         spent_rub: Optional[float] = None
         estimated_spent_rub = estimate_generation_cost_rub(
             settings=settings,
-            rate_sora2=rate_sora2,
-            rate_sora2_pro=rate_sora2_pro,
             rate_veo31=rate_veo31,
         )
         try:
@@ -1171,14 +1159,14 @@ def main() -> None:
             on_progress = make_telegram_progress_callback(sender=sender, min_step=5)
             if remix_source_video_id:
                 job = orchestrator.start_remix(
-                    provider_name=settings.get("provider", "sora"),
+                    provider_name=settings.get("provider", "veo"),
                     source_video_id=remix_source_video_id,
                     prompt=prompt,
                 )
             else:
                 job = orchestrator.start_generation(
                     VideoRequest(
-                        provider=settings.get("provider", "sora"),
+                        provider=settings.get("provider", "veo"),
                         prompt=prompt,
                         seconds=settings["seconds"],
                         model=settings["model"],
@@ -1192,19 +1180,19 @@ def main() -> None:
 
             try:
                 status = orchestrator.wait_until_done(
-                    provider_name=settings.get("provider", "sora"),
+                    provider_name=settings.get("provider", "veo"),
                     job=job,
                     poll_interval_sec=poll_interval,
                     on_progress=lambda s, p, e: on_progress(p, s),
                     should_cancel=lambda: consume_cancel(chat_id),
                 )
-            except RuntimeError as exc:
+            except (RuntimeError, TimeoutError) as exc:
                 raise SoraError(str(exc)) from exc
             if status.status == "failed":
                 raise SoraError(status.error or "Генерация видео не удалась")
 
             result = orchestrator.download_result(
-                provider_name=settings.get("provider", "sora"),
+                provider_name=settings.get("provider", "veo"),
                 job=job,
                 output_path=str(output_path),
             )
@@ -1232,7 +1220,7 @@ def main() -> None:
                 caption=(
                     "Видео готово.\n"
                     f"ID: {last_video_id['value']}\n"
-                    f"Provider: {settings.get('provider', 'sora')}\n"
+                    f"Provider: {settings.get('provider', 'veo')}\n"
                     f"Reference type: {settings.get('reference_image_type', 'asset')}\n"
                     f"Модель: {settings['model']}, {settings['seconds']} сек, {settings['size']}"
                 ),
@@ -1296,14 +1284,10 @@ def main() -> None:
                     f"\nКредиты возвращены: +{charged_credits}. "
                     f"Баланс: {refunded_balance}."
                 )
-            show_retry_sora = (
-                settings.get("provider", "sora") == "veo"
-                and err_text.startswith("Veo временно недоступен")
-            )
             tg.send_message(
                 chat_id,
                 f"Генерация не удалась: {err_text}{refund_line}{extra}",
-                reply_markup=control_keyboard(show_retry_sora=show_retry_sora),
+                reply_markup=control_keyboard(),
             )
         except Exception as exc:
             err_text = compact_generation_error(exc)
@@ -1509,48 +1493,11 @@ def main() -> None:
                 )
                 return
             if cmd == "/remix":
-                if not arg:
-                    tg.send_message(chat_id, "Формат: /remix <source_video_id> <prompt>")
-                    return
-                parts = arg.split(maxsplit=1)
-                if len(parts) != 2:
-                    tg.send_message(chat_id, "Формат: /remix <source_video_id> <prompt>")
-                    return
-                source_video_id, remix_prompt = parts[0].strip(), parts[1].strip()
-                if not source_video_id.startswith("video_") or not remix_prompt:
-                    tg.send_message(chat_id, "Неверный формат: /remix <source_video_id> <prompt>")
-                    return
-                if is_running(chat_id):
-                    tg.send_message(chat_id, "Генерация уже идет. Дождись завершения.")
-                    return
-                settings = get_settings(chat_id)
-                block_reason = provider_block_reason(settings)
-                if block_reason:
-                    tg.send_message(chat_id, block_reason)
-                    return
-                need = generation_credit_cost(settings)
-                ok, balance_after, used_trial, trial_left = consume_generation_access(chat_id, need, settings)
-                if not ok:
-                    tg.send_message(
-                        chat_id,
-                        f"Недостаточно кредитов: нужно {need}, доступно {balance_after}.",
-                    )
-                    return
                 tg.send_message(
                     chat_id,
-                    "Запускаю remix:\n"
-                    f"source={source_video_id}\n"
-                    + (
-                        f"🎁 Использован trial. Осталось попыток: {trial_left}.\nБаланс: {balance_after}."
-                        if used_trial
-                        else f"Списано кредитов: {need}. Остаток: {balance_after}."
-                    ),
+                    "Ремикс для Veo 3.1 Fast не поддерживается. "
+                    "Отправьте новое описание — кредиты не списываются.",
                 )
-                threading.Thread(
-                    target=run_generation,
-                    args=(chat_id, remix_prompt, settings, source_video_id, None, 0 if used_trial else need),
-                    daemon=True,
-                ).start()
                 return
             if cmd == "/status":
                 s = get_settings(chat_id)
@@ -1559,7 +1506,7 @@ def main() -> None:
                     refs_count = len(draft_reference_paths.get(chat_id, []))
                 draft_part = (
                     f"\n\nЧерновик:\nmodel={d['model']}\nseconds={d['seconds']}\nsize={d['size']}"
-                    f"\nprovider={d.get('provider', 'sora')}"
+                    f"\nprovider={d.get('provider', 'veo')}"
                     f"\nreference_type={d.get('reference_image_type', 'asset')}"
                     f"\nreference_images={refs_count}"
                     if d
@@ -1568,7 +1515,7 @@ def main() -> None:
                 tg.send_message(
                     chat_id,
                     "Текущие параметры по умолчанию:\n"
-                    f"provider={s.get('provider', 'sora')}\n"
+                    f"provider={s.get('provider', 'veo')}\n"
                     f"reference_type={s.get('reference_image_type', 'asset')}\n"
                     f"model={s['model']}\nseconds={s['seconds']}\nsize={s['size']}\n"
                     f"credits={get_credits(chat_id)}{draft_part}",
@@ -1831,56 +1778,11 @@ def main() -> None:
             return
 
         if data == "retry_in_sora":
-            if is_running(chat_id):
-                tg.send_message(chat_id, "Сначала дождись завершения текущей генерации.")
-                return
-            prompt = last_prompt_by_chat.get(chat_id)
-            if not prompt:
-                tg.send_message(chat_id, "Нет последнего prompt. Отправь текст для генерации.")
-                return
-            prev = get_settings(chat_id)
-            sora_caps = provider_caps.get("sora")
-            if not sora_caps:
-                tg.send_message(chat_id, "Sora сейчас недоступен.")
-                return
-            fallback_model = str(sora_caps.allowed_models[0])
-            fallback_seconds = int(prev.get("seconds", 4))
-            if fallback_seconds not in sora_caps.allowed_seconds:
-                fallback_seconds = int(sora_caps.allowed_seconds[0])
-            fallback_size = str(prev.get("size", "1280x720"))
-            if fallback_size not in sora_caps.allowed_sizes:
-                fallback_size = str(sora_caps.allowed_sizes[0])
-            settings = {
-                "provider": "sora",
-                "reference_image_type": "asset",
-                "seconds": fallback_seconds,
-                "model": fallback_model,
-                "size": fallback_size,
-            }
-            need = generation_credit_cost(settings)
-            ok, balance_after, used_trial, trial_left = consume_generation_access(chat_id, need, settings)
-            if not ok:
-                tg.send_message(
-                    chat_id,
-                    f"Недостаточно кредитов: нужно {need}, доступно {balance_after}.",
-                )
-                return
-            update_settings(chat_id, **settings)
             tg.send_message(
                 chat_id,
-                "Повторяю в Sora:\n"
-                f"model={settings['model']}, seconds={settings['seconds']}, size={settings['size']}\n"
-                + (
-                    f"🎁 Использован trial. Осталось попыток: {trial_left}. Баланс: {balance_after}."
-                    if used_trial
-                    else f"Списано кредитов: {need}. Остаток: {balance_after}."
-                ),
+                "Sora больше недоступен. Генерация идёт через Veo 3.1 Fast. "
+                "Нажмите «Повторить», чтобы запустить тот же запрос.",
             )
-            threading.Thread(
-                target=run_generation,
-                args=(chat_id, prompt, settings, None, None, 0 if used_trial else need),
-                daemon=True,
-            ).start()
             return
 
         if data.startswith("cfg:set:"):
@@ -1975,7 +1877,7 @@ def main() -> None:
                 tg.send_message(chat_id, "Сначала отправь prompt текстом.")
                 return
             settings = {
-                "provider": draft.get("provider", "sora"),
+                "provider": draft.get("provider", "veo"),
                 "reference_image_type": draft.get("reference_image_type", "asset"),
                 "seconds": draft["seconds"],
                 "model": draft["model"],
@@ -2001,7 +1903,7 @@ def main() -> None:
             tg.send_message(
                 chat_id,
                 "Принято. Запускаю генерацию:\n"
-                f"provider={settings.get('provider', 'sora')}, "
+                f"provider={settings.get('provider', 'veo')}, "
                 f"reference_type={settings.get('reference_image_type', 'asset')}, "
                 f"model={settings['model']}, seconds={settings['seconds']}, size={settings['size']}\n"
                 + (
