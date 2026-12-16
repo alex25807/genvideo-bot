@@ -46,6 +46,19 @@ class OrchestratorValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             orchestrator.start_generation(request)
 
+    def test_allows_single_first_frame(self) -> None:
+        orchestrator = build_orchestrator(api_key="stub")
+        request = VideoRequest(
+            provider="veo",
+            prompt="test",
+            model="google/veo-3.1-fast",
+            seconds=4,
+            size="1280x720",
+            input_reference_path="first.png",
+            reference_image_type="asset",
+        )
+        orchestrator._validate_request(request)
+
 
 if __name__ == "__main__":
     unittest.main()

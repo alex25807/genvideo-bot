@@ -12,8 +12,8 @@ class ProviderCapabilitiesTests(unittest.TestCase):
         veo = caps["veo"]
         self.assertFalse(veo.supports_remix)
         self.assertTrue(veo.supports_input_reference)
-        self.assertFalse(veo.supports_reference_images)
-        self.assertEqual(veo.max_reference_images, 0)
+        self.assertTrue(veo.supports_reference_images)
+        self.assertEqual(veo.max_reference_images, 1)
         self.assertEqual(veo.allowed_seconds, ALLOWED_SECONDS)
         self.assertEqual(veo.allowed_sizes, ALLOWED_SIZES)
         self.assertIn("google/veo-3.1-fast", veo.allowed_models)

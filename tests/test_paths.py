@@ -15,6 +15,7 @@ _PATH_ENVS = (
     "WEB_TASKS_DB_PATH",
     "WEB_OUTPUT_DIR",
     "TELEGRAM_INPUT_REF_DIR",
+    "TELEGRAM_JOBS_DB_PATH",
 )
 
 
@@ -35,6 +36,10 @@ class DataPathTests(unittest.TestCase):
                 paths.telegram_input_ref_dir(),
                 paths.BASE_DIR / "telegram_input_refs",
             )
+            self.assertEqual(
+                paths.telegram_jobs_db_path(),
+                paths.BASE_DIR / "telegram_jobs.db",
+            )
 
     def test_data_dir_sets_defaults_under_mount(self) -> None:
         with patch.dict(os.environ, _env_without_path_vars(DATA_DIR="/data"), clear=True):
@@ -46,6 +51,7 @@ class DataPathTests(unittest.TestCase):
                 paths.telegram_input_ref_dir(),
                 Path("/data/telegram_input_refs"),
             )
+            self.assertEqual(paths.telegram_jobs_db_path(), Path("/data/telegram_jobs.db"))
 
     def test_railway_volume_mount_path_is_fallback_data_dir(self) -> None:
         with patch.dict(
@@ -77,6 +83,7 @@ class DataPathTests(unittest.TestCase):
                 WEB_TASKS_DB_PATH="/tmp/tasks.db",
                 WEB_OUTPUT_DIR="/tmp/videos",
                 TELEGRAM_INPUT_REF_DIR="/tmp/refs",
+                TELEGRAM_JOBS_DB_PATH="/tmp/jobs.db",
             ),
             clear=True,
         ):
@@ -84,6 +91,7 @@ class DataPathTests(unittest.TestCase):
             self.assertEqual(paths.web_tasks_db_path(), Path("/tmp/tasks.db"))
             self.assertEqual(paths.web_output_dir(), Path("/tmp/videos"))
             self.assertEqual(paths.telegram_input_ref_dir(), Path("/tmp/refs"))
+            self.assertEqual(paths.telegram_jobs_db_path(), Path("/tmp/jobs.db"))
 
     def test_legacy_credits_db_path_fallback(self) -> None:
         with patch.dict(
