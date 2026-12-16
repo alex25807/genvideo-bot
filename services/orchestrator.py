@@ -6,6 +6,7 @@ from typing import Callable, Optional
 from providers.factory import ProviderFactory
 from providers.models import ProviderJobRef, ProviderResult, ProviderStatus, VideoRequest
 from services.pricing_policy import PricingPolicy
+from veo_client import resolve_video_model
 
 
 ProgressCallback = Optional[Callable[[str, int, str], None]]
@@ -139,7 +140,8 @@ class VideoOrchestrator:
                 f"Недопустимая длительность {request.seconds}. Разрешено: {caps.allowed_seconds}"
             )
 
-        if request.model not in caps.allowed_models:
+        canonical_model = resolve_video_model(request.model)
+        if canonical_model not in caps.allowed_models and request.model not in caps.allowed_models:
             raise ValueError(f"Недопустимая модель '{request.model}'. Разрешено: {caps.allowed_models}")
 
         if request.size not in caps.allowed_sizes:

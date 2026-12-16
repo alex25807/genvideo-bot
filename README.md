@@ -1,14 +1,14 @@
-# Генерация видео через ProxyAPI + Sora (Telegram Bot)
+# Генерация видео через ProxyAPI + Veo 3.1 Fast (Telegram Bot)
 
-Проект генерирует видео через ProxyAPI/OpenAI Sora и отправляет результат в Telegram.
+Проект генерирует видео через ProxyAPI (`google/veo-3.1-fast`) и отправляет результат в Telegram.
 
 ## Возможности
 
 - Пошаговый сценарий в чате: `prompt -> параметры -> запуск`
 - Кнопки выбора `seconds / model / size`
 - В Telegram добавлен выбор `reference_type` (`asset/style`) в настройках провайдера
-- В Telegram можно отправлять фото в черновик как `referenceImages` (для Veo при включенном флаге)
-- Подготовленный слой `provider` (сейчас: `sora`, расширяемо для Veo)
+- Опциональный один референс-кадр (image-to-video, первый кадр)
+- Провайдер генерации: `veo` (Veo 3.1 Fast через ProxyAPI `/v1/videos`)
 - Прогресс генерации в Telegram
 - Отправка готового `video.mp4` в чат
 - Показ стоимости генерации:
@@ -45,14 +45,14 @@ TELEGRAM_BOT_TOKEN=...
 TELEGRAM_ALLOWED_CHAT_ID=123456789
 TELEGRAM_ADMIN_CHAT_IDS=123456789
 
-DEFAULT_MODEL=sora-2
+DEFAULT_MODEL=google/veo-3.1-fast
 DEFAULT_SECONDS=4
 DEFAULT_SIZE=1280x720
 POLL_INTERVAL=3
 TELEGRAM_UPLOAD_TIMEOUT=600
 
-SORA2_PRICE_PER_SECOND_RUB=20
-SORA2_PRO_PRICE_PER_SECOND_RUB=30
+PROXYAPI_VIDEO_MODEL=google/veo-3.1-fast
+VEO31_PRICE_PER_SECOND_RUB=11.58
 
 DEFAULT_NEW_CHAT_CREDITS=20
 CREDITS_DB_PATH=credits_db.json
@@ -106,7 +106,7 @@ CLI-режим:
 
 ```bash
 python main.py --prompt "Закат над океаном" --seconds 4 --telegram-enable
-# (опционально) python main.py --provider sora --prompt "..." --seconds 4
+# python main.py --provider veo --prompt "..." --seconds 4 --model google/veo-3.1-fast
 ```
 
 Веб-интерфейс (Flask):
@@ -145,39 +145,25 @@ TRIAL_FREE_GENERATIONS=3
 - `/add_credits <chat_id> <amount>` - админ-команда
 - `/set_credits <chat_id> <amount>` - админ-команда
 - `/set_web_token <chat_id> <token>` - привязать web token к пользователю
-- `/remix <source_video_id> <prompt>` - ремикс завершенного видео
+- `/remix` — для Veo 3.1 Fast не поддерживается (кредиты не списываются)
 
 ## Flask API роуты
 
 - `POST /generate` - запускает задачу и возвращает `task_id`
 - `GET /providers` - возвращает capabilities провайдеров для web-формы
-### Экспериментальный Veo provider (опционально)
+### Veo 3.1 Fast (основной генератор)
 
-Для включения Gemini Veo через ProxyAPI:
+Генерация идёт через текущий Videos API ProxyAPI:
 
-```env
-ENABLE_VEO_PROVIDER=1
-```
+- `POST https://api.proxyapi.ru/v1/videos`
+- модель по умолчанию `google/veo-3.1-fast` (можно задать `PROXYAPI_VIDEO_MODEL` или `DEFAULT_MODEL`)
+- длительность: `4`, `6`, `8` секунд
+- разрешение по умолчанию: `720p` без звука (`generate_audio=false`)
+- размеры: `1280x720` и `720x1280`
+- remix не поддерживается
+- один референс можно передать как первый кадр (`input_reference`)
 
-Для включения режима `referenceImages` (до 3 изображений) дополнительно:
-
-```env
-ENABLE_VEO_REFERENCE_IMAGES=1
-```
-
-Текущая реализация Veo поддерживает text-to-video с polling и скачиванием результата.
-Ограничения текущей версии:
-
-- пока без remix;
-- поддерживается `input_reference` (single image, image-to-video);
-- поддерживаются `referenceImages` при `ENABLE_VEO_REFERENCE_IMAGES=1`:
-  - `asset`: до 3 изображений
-  - `style`: ровно 1 изображение
-- для `referenceImages`: `seconds=8` и `size=1280x720`;
-- пока без `lastFrame`;
-- поддерживаемые seconds: `4`, `6`, `8`;
-- поддерживаемые модели: `veo-3.1-generate-preview`;
-- поддерживаемые размеры: `1280x720` и `720x1280`.
+Старые значения `sora-2` / `sora-2-pro` / `veo-3.1-generate-preview` автоматически заменяются на `google/veo-3.1-fast`.
 
 - `GET /status/<task_id>` - возвращает статус (`queued/in_progress/completed/failed`) и прогресс
 - `GET /download/<task_id>` - скачивание готового mp4
@@ -240,12 +226,11 @@ docker compose logs -f bot
 
 ## Как считается списание кредитов
 
-- `sora-2`, `4 сек` = `1` кредит
-- `sora-2`, `8 сек` = `2` кредита
-- `sora-2`, `12 сек` = `3` кредита
-- `sora-2-pro` умножает стоимость в `2` раза
+Ориентир: ~1 кредит за 4 секунды 720p без звука. Отдельного тарифа Pro нет.
 
-Пример: `sora-2-pro` + `8 сек` = `4` кредита.
+- `4 сек` = `1` кредит
+- `6 сек` = `2` кредита (округление вверх)
+- `8 сек` = `2` кредита
 
 ## Единый биллинг (bot + web)
 
@@ -346,15 +331,13 @@ TBANK_PASSWORD=...
 
 Если доступ не выдан, бот показывает оценку стоимости на основе:
 
-- `SORA2_PRICE_PER_SECOND_RUB`
-- `SORA2_PRO_PRICE_PER_SECOND_RUB`
+- `VEO31_PRICE_PER_SECOND_RUB` (по умолчанию `11.58` ₽/сек, 720p без звука)
+- запасной fallback: `SORA2_PRICE_PER_SECOND_RUB`
 
 ## Smoke checklist (перед релизом)
 
-- `sora`: текстовый prompt, `4s`, проверить статус, скачивание и отправку в Telegram/web.
-- `veo` text-to-video: `8s`, модель `veo-3.1-generate-preview`, проверить polling и download.
-- `veo` + `input_reference` (single image): проверить успешный запуск.
-- `veo` + `referenceImages asset` (2-3 изображения, при `ENABLE_VEO_REFERENCE_IMAGES=1`): проверить успешный запуск.
-- `veo` + `referenceType=style` (ровно 1 изображение): проверить успех и ошибку при 2 изображениях.
-- Проверить guard-ошибки: `seconds!=8` или `size!=1280x720` для `referenceImages`.
+- `veo` text-to-video: `google/veo-3.1-fast`, `4s` / `6s` / `8s`, 720p без звука; статус, скачивание, Telegram/web.
+- `veo` + `input_reference` (один кадр): проверить успешный запуск.
+- Ошибка провайдера / модерация / таймаут: пользователь видит понятное сообщение, кредиты возвращаются.
+- `/remix` сообщает, что ремикс не поддерживается, и не списывает кредиты.
 

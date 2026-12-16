@@ -1,5 +1,5 @@
 """
-CLI для генерации видео через ProxyAPI (OpenAI SORA 2).
+CLI для генерации видео через ProxyAPI (Google Veo 3.1 Fast).
 
 Пример запуска:
     python main.py --prompt "Кот играет на пианино" --seconds 4
@@ -27,6 +27,7 @@ from services import (
     validate_generation_params,
 )
 from sora_client import SoraClient, SoraError
+from veo_client import ALLOWED_SECONDS, ALLOWED_SIZES, resolve_video_model
 from telegram_integration import (
     TelegramProgressReporter,
     make_telegram_progress_callback,
@@ -37,12 +38,12 @@ load_dotenv()
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Генерация видео через ProxyAPI + SORA 2",
+        description="Генерация видео через ProxyAPI + Veo 3.1 Fast",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Примеры:\n"
             '  python main.py --prompt "Закат над океаном" --seconds 4\n'
-            '  python main.py --prompt "Кот на крыше" --seconds 8 --model sora-2-pro\n'
+            '  python main.py --prompt "Кот на крыше" --seconds 8 --model google/veo-3.1-fast\n'
         ),
     )
     parser.add_argument(
@@ -54,26 +55,25 @@ def parse_args() -> argparse.Namespace:
         "--seconds",
         type=int,
         default=4,
-        choices=[4, 6, 8, 12],
+        choices=list(ALLOWED_SECONDS),
         help="Длительность видео в секундах (по умолчанию: 4)",
     )
     parser.add_argument(
         "--provider",
-        default="sora",
-        choices=["sora", "veo"],
-        help="Провайдер генерации (по умолчанию: sora)",
+        default="veo",
+        choices=["veo", "sora"],
+        help="Провайдер генерации (по умолчанию: veo; sora перенаправляется на Veo)",
     )
     parser.add_argument(
         "--model",
-        default="sora-2",
-        choices=["sora-2", "sora-2-pro", "veo-3.1-generate-preview"],
-        help="Модель генерации (по умолчанию: sora-2)",
+        default=resolve_video_model(),
+        help="Модель генерации (по умолчанию: google/veo-3.1-fast)",
     )
     parser.add_argument(
         "--size",
         default="1280x720",
-        choices=["720x1280", "1280x720", "1024x1792", "1792x1024"],
-        help="Разрешение видео (по умолчанию: 1280x720)",
+        choices=list(ALLOWED_SIZES),
+        help="Разрешение видео, 720p (по умолчанию: 1280x720)",
     )
     parser.add_argument(
         "--output",
@@ -305,7 +305,7 @@ def main() -> None:
                 provider=args.provider,
                 prompt=args.prompt,
                 seconds=args.seconds,
-                model=args.model,
+                model=resolve_video_model(args.model),
                 size=args.size,
             )
             caps = validate_generation_params(
@@ -319,12 +319,15 @@ def main() -> None:
             job = orchestrator.start_generation(request)
             on_job_created(job.external_id, job.status)
             on_progress(0, job.status)
-            status = orchestrator.wait_until_done(
-                provider_name=request.provider,
-                job=job,
-                poll_interval_sec=args.poll_interval,
-                on_progress=lambda s, p, e: on_progress(p, s),
-            )
+            try:
+                status = orchestrator.wait_until_done(
+                    provider_name=request.provider,
+                    job=job,
+                    poll_interval_sec=args.poll_interval,
+                    on_progress=lambda s, p, e: on_progress(p, s),
+                )
+            except TimeoutError as exc:
+                raise SoraError(str(exc)) from exc
             if status.status == "failed":
                 raise SoraError(status.error or "Генерация видео не удалась")
             result = orchestrator.download_result(

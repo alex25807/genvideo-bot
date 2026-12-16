@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sora Video Generator</title>
+  <title>Veo Video Generator</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -157,7 +157,7 @@
 </head>
 <body>
   <div class="container">
-    <h2>Генерация видео (ProxyAPI + Sora)</h2>
+    <h2>Генерация видео (ProxyAPI + Veo 3.1 Fast)</h2>
 
     <div class="row">
       <label for="prompt">Prompt</label>
@@ -201,9 +201,9 @@
           <option value="style">style</option>
         </select>
       </div>
-      <div class="row">
-        <label for="remixSourceId">Remix source video_id (опционально)</label>
-        <input id="remixSourceId" type="text" placeholder="video_... (если нужен remix)">
+      <div class="row" id="remixSourceRow">
+        <label for="remixSourceId">Remix source video_id (Veo не поддерживает)</label>
+        <input id="remixSourceId" type="text" placeholder="недоступно для Veo 3.1 Fast" disabled>
       </div>
     </div>
 
@@ -211,22 +211,21 @@
       <div class="row">
         <label for="provider">Провайдер</label>
         <select id="provider">
-          <option value="sora">sora</option>
+          <option value="veo">veo</option>
         </select>
       </div>
       <div class="row">
         <label for="seconds">Длительность</label>
         <select id="seconds">
           <option value="4">4 сек</option>
+          <option value="6">6 сек</option>
           <option value="8">8 сек</option>
-          <option value="12">12 сек</option>
         </select>
       </div>
       <div class="row">
         <label for="model">Модель</label>
         <select id="model">
-          <option value="sora-2">sora-2</option>
-          <option value="sora-2-pro">sora-2-pro</option>
+          <option value="google/veo-3.1-fast">google/veo-3.1-fast</option>
         </select>
       </div>
     </div>
@@ -234,10 +233,8 @@
     <div class="row">
       <label for="size">Размер</label>
       <select id="size">
-        <option value="1280x720">1280x720</option>
-        <option value="720x1280">720x1280</option>
-        <option value="1024x1792">1024x1792</option>
-        <option value="1792x1024">1792x1024</option>
+        <option value="1280x720">1280x720 (720p)</option>
+        <option value="720x1280">720x1280 (720p)</option>
       </select>
     </div>
 
@@ -284,6 +281,7 @@
     const inputReferenceTypeEl = document.getElementById("inputReferenceType");
     const inputReferenceTypeRowEl = document.getElementById("inputReferenceTypeRow");
     const remixSourceIdEl = document.getElementById("remixSourceId");
+    const remixSourceRowEl = document.getElementById("remixSourceRow");
     const generateBtn = document.getElementById("generateBtn");
     const taskIdEl = document.getElementById("taskId");
     const statusEl = document.getElementById("status");
@@ -304,15 +302,15 @@
     let paymentPollTimer = null;
     let lastPaymentId = localStorage.getItem("last_payment_id") || null;
     let providerCaps = {
-      sora: {
-        supports_remix: true,
+      veo: {
+        supports_remix: false,
         supports_input_reference: true,
         supports_reference_images: false,
         max_reference_images: 0,
         supported_reference_types: [],
-        allowed_seconds: [4, 8, 12],
-        allowed_models: ["sora-2", "sora-2-pro"],
-        allowed_sizes: ["1280x720", "720x1280", "1024x1792", "1792x1024"],
+        allowed_seconds: [4, 6, 8],
+        allowed_models: ["google/veo-3.1-fast"],
+        allowed_sizes: ["1280x720", "720x1280"],
         is_stub: false,
         stub_message: "",
       },
@@ -437,15 +435,8 @@
     }
 
     function estimateNeedCredits() {
-      const provider = providerEl.value || "sora";
       const seconds = Number(secondsEl.value || 4);
-      const model = modelEl.value || "sora-2";
-      if (provider === "veo") {
-        return ({4: 1, 6: 2, 8: 2}[seconds] || 1);
-      }
-      const secMult = {4: 1, 8: 2, 12: 3}[seconds] || 1;
-      const modelMult = model === "sora-2-pro" ? 2 : 1;
-      return secMult * modelMult;
+      return ({4: 1, 6: 2, 8: 2}[seconds] || 1);
     }
 
     function refillSelect(selectEl, values, selectedValue) {
@@ -464,10 +455,15 @@
     }
 
     function applyProviderCapabilities(providerName) {
-      const caps = providerCaps[providerName] || providerCaps.sora;
+      const caps = providerCaps[providerName] || providerCaps.veo;
       refillSelect(secondsEl, caps.allowed_seconds, secondsEl.value);
       refillSelect(modelEl, caps.allowed_models, modelEl.value);
       refillSelect(sizeEl, caps.allowed_sizes, sizeEl.value);
+      if (remixSourceRowEl) {
+        remixSourceRowEl.style.display = caps.supports_remix ? "block" : "none";
+        remixSourceIdEl.disabled = !caps.supports_remix;
+        if (!caps.supports_remix) remixSourceIdEl.value = "";
+      }
       const supportsRefs = !!caps.supports_reference_images;
       inputReferencesRowEl.style.display = supportsRefs ? "block" : "none";
       inputReferenceTypeRowEl.style.display = supportsRefs ? "block" : "none";
@@ -501,11 +497,11 @@
         providerCaps = data.providers;
         const names = Object.keys(providerCaps);
         if (!names.length) throw new Error("providers пуст");
-        refillSelect(providerEl, names, data.default_provider || "sora");
+        refillSelect(providerEl, names, data.default_provider || "veo");
         applyProviderCapabilities(providerEl.value);
       } catch (_err) {
-        refillSelect(providerEl, ["sora"], "sora");
-        applyProviderCapabilities("sora");
+        refillSelect(providerEl, ["veo"], "veo");
+        applyProviderCapabilities("veo");
       }
     }
 
@@ -719,7 +715,7 @@
 
       try {
         const formData = new FormData();
-        const provider = providerEl.value || "sora";
+        const provider = providerEl.value || "veo";
         formData.append("prompt", prompt);
         formData.append("client_token", clientToken);
         formData.append("provider", provider);
@@ -740,17 +736,6 @@
         }
         if (refFiles.length) {
           formData.append("input_reference_type", refType);
-          if (provider === "veo") {
-            if (Number(secondsEl.value) !== 8) {
-              throw new Error("Для Veo referenceImages требуется seconds=8");
-            }
-            if (sizeEl.value !== "1280x720") {
-              throw new Error("Для Veo referenceImages требуется size=1280x720");
-            }
-            if (refType === "style" && refFiles.length !== 1) {
-              throw new Error("Для Veo referenceType=style нужно ровно 1 изображение");
-            }
-          }
           refFiles.forEach((f) => formData.append("input_references", f));
         }
 
@@ -810,7 +795,7 @@
       await pollPaymentStatus(lastPaymentId, clientToken);
     });
 
-    providerEl.addEventListener("change", () => applyProviderCapabilities(providerEl.value || "sora"));
+    providerEl.addEventListener("change", () => applyProviderCapabilities(providerEl.value || "veo"));
     [secondsEl, modelEl].forEach((el) => el.addEventListener("change", renderNeedCredits));
     clientTokenEl.addEventListener("blur", () => {
       localStorage.setItem("web_client_token", clientTokenEl.value.trim());
