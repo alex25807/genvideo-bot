@@ -222,27 +222,64 @@ def parse_command(text: str) -> tuple[str, Optional[str]]:
     return cmd, arg
 
 
-def build_help() -> str:
-    return (
-        "Ваши действия:\n"
-        "1) Выбери режим ниже: «Генерировать в боте» или «Открыть веб».\n"
-        "2) Если выбрал бота — отправь prompt и настрой параметры кнопками.\n"
-        "3) Нажми «Запустить» и дождись готового видео.\n\n"
+SIZE_LABELS_RU = {
+    "1280x720": "Горизонтальное 16:9",
+    "720x1280": "Вертикальное 9:16",
+}
+
+
+def format_size_label(size: str) -> str:
+    key = (size or "").strip()
+    return SIZE_LABELS_RU.get(key, key or SIZE_LABELS_RU["1280x720"])
+
+
+def format_seconds_label(seconds: int | str) -> str:
+    return f"{int(seconds)} сек"
+
+
+def format_reference_line(count: int) -> Optional[str]:
+    n = int(count or 0)
+    if n <= 0:
+        return None
+    return f"Референс: {n} фото"
+
+
+def user_generation_summary(seconds: int, size: str, refs_count: int = 0) -> str:
+    lines = [
+        f"Длительность: {format_seconds_label(seconds)}",
+        f"Формат: {format_size_label(size)}",
+    ]
+    ref_line = format_reference_line(refs_count)
+    if ref_line:
+        lines.append(ref_line)
+    return "\n".join(lines)
+
+
+def build_help(*, include_admin: bool = False) -> str:
+    text = (
+        "Как пользоваться:\n"
+        "1) Выберите режим: «Генерировать в боте» или «Открыть веб».\n"
+        "2) Напишите, какое видео нужно, и выберите длительность и формат.\n"
+        "3) Нажмите «Запустить» и дождитесь готового ролика.\n\n"
         "Команды:\n"
         "/credits — баланс кредитов\n"
         "/trial — остаток бесплатных генераций\n"
         "/buy — купить пакет кредитов\n"
         "/paycheck — проверить статус последней оплаты\n"
-        "/web — открыть web c уже подставленным client_token\n"
-        "/myid — показать chat_id\n"
-        "/admin [chat_id] — админ-панель кредитов\n"
-        "/set_web_token <chat_id> <token> — привязать web токен к пользователю\n"
-        "/remix — ремикс текущей моделью не поддерживается\n"
-        "/refs — показать текущие reference images в черновике\n"
-        "/clearrefs — очистить reference images в черновике\n"
-        "/status — текущие параметры\n"
-        "/help — помощь"
+        "/web — открыть сайт с уже подставленным доступом\n"
+        "/status — текущие настройки\n"
+        "/help — эта справка"
     )
+    if include_admin:
+        text += (
+            "\n\nКоманды администратора:\n"
+            "/myid — показать chat_id\n"
+            "/admin [chat_id] — панель кредитов\n"
+            "/set_web_token <chat_id> <token> — привязать web-токен\n"
+            "/refs — вложения в черновике\n"
+            "/clearrefs — убрать вложения из черновика"
+        )
+    return text
 
 
 def build_welcome() -> str:
@@ -250,13 +287,13 @@ def build_welcome() -> str:
         "Привет! Я бот для генерации видео по вашему запросу.\n\n"
         "Ваши действия:\n"
         "1️⃣ Выберите режим: 🤖 в боте или 🌐 в вебе.\n"
-        "2️⃣ Введите идею ролика (prompt) и параметры.\n"
+        "2️⃣ Напишите идею ролика и выберите длительность и формат.\n"
         "3️⃣ Запустите генерацию и получите готовое видео.\n\n"
         "✅ Что умею:\n"
         "• генерировать видео в Telegram и через веб;\n"
         "• показывать баланс кредитов и статус оплаты;\n"
-        "• открывать веб со встроенным client_token (команда /web).\n\n"
-        "Нужна справка по всем командам — отправьте /help."
+        "• открывать веб по персональной ссылке (команда /web).\n\n"
+        "Нужна справка — отправьте /help."
     )
 
 
@@ -336,9 +373,9 @@ def compact_generation_error(err: Exception | str, max_len: int = 600) -> str:
     if any(token in low for token in ("moderat", "safety", "policy", "blocked", "prohibited", "nsfw")):
         return "Запрос отклонён модерацией. Измените описание и попробуйте снова."
     if "service_disabled" in low or "generativelanguage.googleapis.com" in low:
-        return "Сервис генерации временно недоступен у провайдера. Попробуйте позже."
-    if "api_key_invalid" in low or "api key not valid" in low:
-        return "Провайдер отклонил ключ API. Проверьте PROXYAPI_KEY."
+        return "Сервис генерации временно недоступен. Попробуйте позже."
+    if "api_key_invalid" in low or "api key not valid" in low or "proxyapi_key" in low:
+        return "Сервис генерации сейчас недоступен. Попробуйте позже."
 
     if len(text) > max_len:
         return text[:max_len].rstrip() + " ...[сообщение сокращено]"
@@ -417,66 +454,47 @@ def settings_text(draft: dict, credits_balance: int) -> str:
     preview = prompt if len(prompt) <= 220 else f"{prompt[:220]}..."
     credits_need = generation_credit_cost(draft)
     refs_count = int(draft.get("reference_images_count", 0) or 0)
+    summary = user_generation_summary(
+        seconds=int(draft.get("seconds", 4)),
+        size=str(draft.get("size", "1280x720")),
+        refs_count=refs_count,
+    )
     return (
-        "Проверь параметры перед генерацией:\n\n"
-        f"Prompt:\n{preview}\n\n"
-        f"provider: {draft.get('provider', 'veo')}\n"
-        f"reference_type: {draft.get('reference_image_type', 'asset')}\n"
-        f"reference_images: {refs_count}\n"
-        f"seconds: {draft['seconds']}\n"
-        f"model: {draft['model']}\n"
-        f"size: {draft['size']}\n\n"
-        f"Нужно кредитов: {credits_need}\n"
-        f"Баланс кредитов: {credits_balance}"
+        "Проверьте параметры перед запуском:\n\n"
+        f"Описание:\n{preview}\n\n"
+        f"{summary}\n\n"
+        f"Стоимость: {credits_need} кр.\n"
+        f"Баланс: {credits_balance} кр."
     )
 
 
 def settings_keyboard(
     draft: dict,
-    provider_names: tuple[str, ...],
-    provider_caps: dict,
+    provider_names: tuple[str, ...] | None = None,
+    provider_caps: dict | None = None,
 ) -> dict:
+    del provider_names
     def mark(value: str, current: str) -> str:
         return "✅" if value == current else "▫️"
 
     current_provider = normalize_provider(draft.get("provider"), default_provider="veo")
-    caps = provider_caps.get(current_provider) or next(iter(provider_caps.values()))
-    allowed_seconds = tuple(caps.allowed_seconds)
-    allowed_models = tuple(caps.allowed_models)
-    allowed_sizes = tuple(caps.allowed_sizes)
-    allowed_ref_types = tuple(caps.supported_reference_types or ())
+    caps = (provider_caps or {}).get(current_provider)
+    if caps is None and provider_caps:
+        caps = next(iter(provider_caps.values()))
+    allowed_seconds = tuple(getattr(caps, "allowed_seconds", (4, 6, 8)))
+    allowed_sizes = tuple(getattr(caps, "allowed_sizes", ("1280x720", "720x1280")))
+    refs_count = int(draft.get("reference_images_count", 0) or 0)
 
     sec_buttons = [
         {
-            "text": f"{mark(str(v), str(draft['seconds']))} {v}s",
+            "text": f"{mark(str(v), str(draft['seconds']))} {format_seconds_label(v)}",
             "callback_data": f"cfg:set:seconds:{v}",
         }
         for v in allowed_seconds
     ]
-    provider_buttons = [
-        {
-            "text": f"{mark(v, draft.get('provider', 'veo'))} {v}",
-            "callback_data": f"cfg:set:provider:{v}",
-        }
-        for v in provider_names
-    ]
-    ref_type_buttons = [
-        {
-            "text": f"{mark(v, draft.get('reference_image_type', 'asset'))} ref:{v}",
-            "callback_data": f"cfg:set:ref_type:{v}",
-        }
-        for v in allowed_ref_types
-    ]
-    model_buttons = [
-        {
-            "text": f"{mark(v, draft['model'])} {v}",
-            "callback_data": f"cfg:set:model:{v}",
-        }
-        for v in allowed_models
-    ]
     size_buttons = [
         {
-            "text": f"{mark(v, draft['size'])} {v}",
+            "text": f"{mark(v, draft['size'])} {format_size_label(v)}",
             "callback_data": f"cfg:set:size:{v}",
         }
         for v in allowed_sizes
@@ -486,26 +504,22 @@ def settings_keyboard(
     for i in range(0, len(size_buttons), 2):
         size_rows.append(size_buttons[i : i + 2])
 
+    extra_rows = []
+    if refs_count > 0:
+        extra_rows.append(
+            [{"text": "🧹 Убрать фото", "callback_data": "cfg:clearrefs"}]
+        )
+
     return {
-        "inline_keyboard": (
-            [
-            provider_buttons,
-            ]
-            + ([ref_type_buttons] if ref_type_buttons else [])
-            + [
+        "inline_keyboard": [
             sec_buttons,
-            model_buttons,
             *size_rows,
-            [
-                {"text": "📎 Refs", "callback_data": "cfg:refs"},
-                {"text": "🧹 Clear refs", "callback_data": "cfg:clearrefs"},
-            ],
+            *extra_rows,
             [
                 {"text": "▶️ Запустить", "callback_data": "cfg:start"},
                 {"text": "✖️ Отмена", "callback_data": "cfg:cancel"},
             ],
-            ]
-        )
+        ]
     }
 
 
@@ -888,9 +902,9 @@ def main() -> None:
         provider = normalize_provider(settings.get("provider"), default_provider=default_provider)
         caps = provider_caps.get(provider)
         if caps is None:
-            return f"Provider '{provider}' недоступен."
+            return "Сервис генерации сейчас недоступен. Попробуйте позже."
         if caps.is_stub:
-            return stub_provider_message(provider)
+            return "Сервис генерации сейчас недоступен. Попробуйте позже."
         return None
 
     def is_running(chat_id: int) -> bool:
@@ -982,7 +996,7 @@ def main() -> None:
     def render_draft_ui(chat_id: int) -> None:
         draft = get_draft(chat_id)
         if not draft:
-            tg.send_message(chat_id, "Сначала отправь prompt текстом.")
+            tg.send_message(chat_id, "Сначала напишите, какое видео нужно.")
             return
         with lock:
             draft["reference_images_count"] = len(draft_reference_paths.get(chat_id, []))
@@ -1010,7 +1024,7 @@ def main() -> None:
     def add_reference_image_for_draft(chat_id: int, photo_sizes: list[dict]) -> None:
         draft = get_draft(chat_id)
         if not draft:
-            tg.send_message(chat_id, "Сначала отправь prompt текстом, затем отправь фото.")
+            tg.send_message(chat_id, "Сначала напишите описание ролика, затем пришлите фото.")
             return
         settings = sanitize_settings(draft)
         provider = settings.get("provider", "veo")
@@ -1018,7 +1032,7 @@ def main() -> None:
         if not caps.supports_reference_images:
             tg.send_message(
                 chat_id,
-                f"Provider '{provider}' не поддерживает referenceImages в текущей конфигурации.",
+                "К этому ролику нельзя прикрепить фото. Запустите генерацию по тексту.",
             )
             return
         if not photo_sizes:
@@ -1028,7 +1042,7 @@ def main() -> None:
         ref_type = settings.get("reference_image_type", "asset")
         max_refs = int(caps.max_reference_images or 0)
         if max_refs <= 0:
-            tg.send_message(chat_id, "ReferenceImages сейчас недоступны.")
+            tg.send_message(chat_id, "Сейчас нельзя прикрепить фото к этому ролику.")
             return
 
         with lock:
@@ -1038,8 +1052,8 @@ def main() -> None:
         if len(existing) >= max_refs:
             tg.send_message(
                 chat_id,
-                f"Лимит referenceImages для типа '{ref_type}': {max_refs}. "
-                "Очисти черновик (/cancel) или отправь новый prompt.",
+                f"Можно прикрепить не больше {max_refs} фото. "
+                "Уберите лишние или напишите новое описание.",
             )
             return
 
@@ -1068,29 +1082,21 @@ def main() -> None:
             render_draft_ui(chat_id)
             tg.send_message(
                 chat_id,
-                f"Reference image добавлен ({len(current)}/{max_refs}) для type='{ref_type}'.",
+                f"Фото добавлено ({len(current)}/{max_refs}).",
             )
         except Exception as exc:
-            tg.send_message(chat_id, f"Не удалось загрузить reference image: {exc}")
+            tg.send_message(chat_id, f"Не удалось загрузить фото: {exc}")
 
     def refs_summary(chat_id: int) -> str:
         draft = get_draft(chat_id)
         if not draft:
-            return "Черновик отсутствует. Сначала отправь prompt."
+            return "Черновика нет. Сначала напишите, какое видео нужно."
         settings = sanitize_settings(draft)
-        ref_type = settings.get("reference_image_type", "asset")
         with lock:
             refs = list(draft_reference_paths.get(chat_id, []))
-        names = [Path(p).name for p in refs]
-        lines = [
-            f"provider={settings.get('provider', 'veo')}",
-            f"reference_type={ref_type}",
-            f"reference_images={len(refs)}",
-        ]
-        if names:
-            lines.append("Файлы:")
-            lines.extend(f"- {n}" for n in names)
-        return "\n".join(lines)
+        if not refs:
+            return "К черновику фото не прикреплено."
+        return f"Референс: {len(refs)} фото."
 
     def clear_refs(chat_id: int) -> int:
         with lock:
@@ -1149,7 +1155,7 @@ def main() -> None:
                     tg.edit_message(
                         chat_id,
                         progress_message_id,
-                        f"Задание создано: {video_id}\nСтатус: {status}",
+                        "Видео поставлено в очередь. Можно подождать или отменить.",
                         reply_markup=control_keyboard(),
                     )
 
@@ -1208,14 +1214,12 @@ def main() -> None:
                 upload_mode == "document"
                 or (upload_mode == "auto" and file_size_mb >= upload_document_threshold_mb)
             )
-            upload_mode_text = "document" if send_as_document else "video"
             if progress_message_id is not None:
                 tg.edit_message(
                     chat_id,
                     progress_message_id,
                     (
-                        "Видео сгенерировано. Идёт загрузка в Telegram...\n"
-                        f"Режим: {upload_mode_text}, размер: {file_size_mb:.1f} MB"
+                        "Видео готово. Загружаю в чат..."
                     ),
                     reply_markup=control_keyboard(),
                 )
@@ -1225,10 +1229,11 @@ def main() -> None:
                 video_path=path,
                 caption=(
                     "Видео готово.\n"
-                    f"ID: {last_video_id['value']}\n"
-                    f"Provider: {settings.get('provider', 'veo')}\n"
-                    f"Reference type: {settings.get('reference_image_type', 'asset')}\n"
-                    f"Модель: {settings['model']}, {settings['seconds']} сек, {settings['size']}"
+                    + user_generation_summary(
+                        seconds=settings["seconds"],
+                        size=settings["size"],
+                        refs_count=len(reference_paths),
+                    )
                 ),
                 upload_timeout_sec=upload_timeout_sec,
                 send_as_document=send_as_document,
@@ -1246,10 +1251,7 @@ def main() -> None:
                 if spent_rub is not None:
                     final_text += f"\nНа генерацию израсходовано: {spent_rub:.2f} руб."
                 else:
-                    final_text += (
-                        f"\nОценка стоимости: ~{estimated_spent_rub:.2f} руб."
-                        "\n(точная сумма недоступна без разрешения «Запрос баланса» у ключа)"
-                    )
+                    final_text += f"\nОриентировочная стоимость: ~{estimated_spent_rub:.2f} ₽."
                 tg.edit_message(
                     chat_id,
                     progress_message_id,
@@ -1280,10 +1282,7 @@ def main() -> None:
                 except Exception:
                     pass
             if not extra:
-                extra = (
-                    f"\nОценка стоимости попытки: ~{estimated_spent_rub:.2f} руб."
-                    "\n(точная сумма недоступна без разрешения «Запрос баланса» у ключа)"
-                )
+                extra = f"\nОриентировочная стоимость попытки: ~{estimated_spent_rub:.2f} ₽."
             refund_line = ""
             if refunded_balance is not None:
                 refund_line = (
@@ -1335,7 +1334,7 @@ def main() -> None:
                 )
                 return
             if cmd == "/help":
-                tg.send_message(chat_id, build_help())
+                tg.send_message(chat_id, build_help(include_admin=is_admin(chat_id)))
                 tg.send_message(
                     chat_id,
                     "Быстрый выбор режима:",
@@ -1357,11 +1356,11 @@ def main() -> None:
                 if created:
                     tg.send_message(
                         chat_id,
-                        "Готово: я автоматически создал ваш web token.",
+                        "Готово: я автоматически создал ваш доступ к сайту.",
                     )
                 tg.send_message(
                     chat_id,
-                    "Откройте сайт по этой ссылке (token подставится автоматически):\n"
+                    "Откройте сайт по этой ссылке (доступ подставится автоматически):\n"
                     f"{web_url}",
                 )
                 return
@@ -1410,7 +1409,10 @@ def main() -> None:
                 return
             if cmd == "/clearrefs":
                 deleted = clear_refs(chat_id)
-                tg.send_message(chat_id, f"Очищено reference images: {deleted}")
+                tg.send_message(
+                    chat_id,
+                    "Фото убрано." if deleted else "К черновику фото не было прикреплено.",
+                )
                 render_draft_ui(chat_id)
                 return
             if cmd == "/admin":
@@ -1501,8 +1503,8 @@ def main() -> None:
             if cmd == "/remix":
                 tg.send_message(
                     chat_id,
-                    "Ремикс для Veo 3.1 Fast не поддерживается. "
-                    "Отправьте новое описание — кредиты не списываются.",
+                    "Переделать уже готовое видео пока нельзя. "
+                    "Напишите новое описание — кредиты за это не списываются.",
                 )
                 return
             if cmd == "/status":
@@ -1510,22 +1512,40 @@ def main() -> None:
                 d = get_draft(chat_id)
                 with lock:
                     refs_count = len(draft_reference_paths.get(chat_id, []))
-                draft_part = (
-                    f"\n\nЧерновик:\nmodel={d['model']}\nseconds={d['seconds']}\nsize={d['size']}"
-                    f"\nprovider={d.get('provider', 'veo')}"
-                    f"\nreference_type={d.get('reference_image_type', 'asset')}"
-                    f"\nreference_images={refs_count}"
-                    if d
-                    else "\n\nЧерновик: отсутствует"
+                user_part = (
+                    "Текущие настройки:\n"
+                    + user_generation_summary(
+                        seconds=int(s.get("seconds", 4)),
+                        size=str(s.get("size", "1280x720")),
+                    )
+                    + f"\nБаланс: {get_credits(chat_id)} кр."
                 )
-                tg.send_message(
-                    chat_id,
-                    "Текущие параметры по умолчанию:\n"
-                    f"provider={s.get('provider', 'veo')}\n"
-                    f"reference_type={s.get('reference_image_type', 'asset')}\n"
-                    f"model={s['model']}\nseconds={s['seconds']}\nsize={s['size']}\n"
-                    f"credits={get_credits(chat_id)}{draft_part}",
-                )
+                if d:
+                    user_part += (
+                        "\n\nЧерновик:\n"
+                        + user_generation_summary(
+                            seconds=int(d.get("seconds", 4)),
+                            size=str(d.get("size", "1280x720")),
+                            refs_count=refs_count,
+                        )
+                    )
+                else:
+                    user_part += "\n\nЧерновика нет."
+                if is_admin(chat_id):
+                    user_part += (
+                        "\n\n[admin]\n"
+                        f"provider={s.get('provider', 'veo')}\n"
+                        f"model={s.get('model')}\n"
+                        f"size={s.get('size')}\n"
+                        f"seconds={s.get('seconds')}"
+                    )
+                    if d:
+                        user_part += (
+                            f"\ndraft_model={d.get('model')}\n"
+                            f"draft_provider={d.get('provider')}\n"
+                            f"reference_images={refs_count}"
+                        )
+                tg.send_message(chat_id, user_part)
                 return
             tg.send_message(chat_id, "Неизвестная команда. /help")
             return
@@ -1574,7 +1594,7 @@ def main() -> None:
 
         prompt = text.strip()
         if not prompt:
-            tg.send_message(chat_id, "Отправь текстовый prompt для генерации.")
+            tg.send_message(chat_id, "Напишите текстом, какое видео нужно.")
             return
 
         last_prompt_by_chat[chat_id] = prompt
@@ -1616,7 +1636,7 @@ def main() -> None:
         if data == "start:bot":
             tg.send_message(
                 chat_id,
-                "Режим бота активен. Пришлите текстовый prompt — открою параметры генерации.",
+                "Режим бота. Напишите, какое видео нужно — открою длительность и формат.",
             )
             return
 
@@ -1625,11 +1645,11 @@ def main() -> None:
             if created:
                 tg.send_message(
                     chat_id,
-                    "Готово: я автоматически создал ваш web token.",
+                    "Готово: я автоматически создал ваш доступ к сайту.",
                 )
             tg.send_message(
                 chat_id,
-                "Откройте сайт по этой ссылке (token подставится автоматически):\n"
+                "Откройте сайт по этой ссылке (доступ подставится автоматически):\n"
                 f"{web_url}",
             )
             return
@@ -1752,7 +1772,7 @@ def main() -> None:
                 return
             prompt = last_prompt_by_chat.get(chat_id)
             if not prompt:
-                tg.send_message(chat_id, "Нет последнего prompt. Отправь текст для генерации.")
+                tg.send_message(chat_id, "Нет предыдущего описания. Напишите, какое видео нужно.")
                 return
             settings = get_settings(chat_id)
             block_reason = provider_block_reason(settings)
@@ -1770,10 +1790,10 @@ def main() -> None:
             tg.send_message(
                 chat_id,
                 (
-                    f"🎁 Использован trial. Осталось попыток: {trial_left}. Баланс: {balance_after}. "
+                    f"🎁 Использована бесплатная попытка. Осталось: {trial_left}. Баланс: {balance_after} кр. "
                     "Повторяю генерацию..."
                     if used_trial
-                    else f"Списано кредитов: {need}. Остаток: {balance_after}. Повторяю генерацию..."
+                    else f"Списано: {need} кр. Остаток: {balance_after} кр. Повторяю генерацию..."
                 ),
             )
             threading.Thread(
@@ -1786,8 +1806,7 @@ def main() -> None:
         if data == "retry_in_sora":
             tg.send_message(
                 chat_id,
-                "Sora больше недоступен. Генерация идёт через Veo 3.1 Fast. "
-                "Нажмите «Повторить», чтобы запустить тот же запрос.",
+                "Эта кнопка больше не нужна. Нажмите «Повторить», чтобы запустить тот же запрос.",
             )
             return
 
@@ -1801,7 +1820,7 @@ def main() -> None:
             field, value = parts[2], parts[3]
             draft = get_draft(chat_id)
             if not draft:
-                tg.send_message(chat_id, "Сначала отправь prompt текстом.")
+                tg.send_message(chat_id, "Сначала напишите, какое видео нужно.")
                 return
             current_provider = normalize_provider(draft.get("provider"), default_provider=default_provider)
             caps = provider_caps.get(current_provider) or provider_caps[default_provider]
@@ -1861,7 +1880,7 @@ def main() -> None:
 
         if data == "cfg:cancel":
             clear_draft(chat_id)
-            tg.send_message(chat_id, "Черновик сброшен. Пришли новый prompt.")
+            tg.send_message(chat_id, "Черновик сброшен. Напишите новое описание ролика.")
             return
 
         if data == "cfg:refs":
@@ -1870,7 +1889,10 @@ def main() -> None:
 
         if data == "cfg:clearrefs":
             deleted = clear_refs(chat_id)
-            tg.send_message(chat_id, f"Очищено reference images: {deleted}")
+            tg.send_message(
+                chat_id,
+                "Фото убрано." if deleted else "К черновику фото не было прикреплено.",
+            )
             render_draft_ui(chat_id)
             return
 
@@ -1880,7 +1902,7 @@ def main() -> None:
                 return
             draft = get_draft(chat_id)
             if not draft:
-                tg.send_message(chat_id, "Сначала отправь prompt текстом.")
+                tg.send_message(chat_id, "Сначала напишите, какое видео нужно.")
                 return
             settings = {
                 "provider": draft.get("provider", "veo"),
@@ -1909,13 +1931,16 @@ def main() -> None:
             tg.send_message(
                 chat_id,
                 "Принято. Запускаю генерацию:\n"
-                f"provider={settings.get('provider', 'veo')}, "
-                f"reference_type={settings.get('reference_image_type', 'asset')}, "
-                f"model={settings['model']}, seconds={settings['seconds']}, size={settings['size']}\n"
+                + user_generation_summary(
+                    seconds=settings["seconds"],
+                    size=settings["size"],
+                    refs_count=len(draft_refs),
+                )
+                + "\n"
                 + (
-                    f"🎁 Использован trial. Осталось попыток: {trial_left}. Баланс: {balance_after}."
+                    f"🎁 Использована бесплатная попытка. Осталось: {trial_left}. Баланс: {balance_after} кр."
                     if used_trial
-                    else f"Списано кредитов: {need}. Остаток: {balance_after}."
+                    else f"Списано: {need} кр. Остаток: {balance_after} кр."
                 ),
             )
             threading.Thread(

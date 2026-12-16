@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Veo Video Generator</title>
+  <title>Генерация видео</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -157,16 +157,16 @@
 </head>
 <body>
   <div class="container">
-    <h2>Генерация видео (ProxyAPI + Veo 3.1 Fast)</h2>
+    <h2>Генерация видео</h2>
 
     <div class="row">
-      <label for="prompt">Prompt</label>
-      <input id="prompt" type="text" placeholder="Например: Орел в полете крепко держит рыбу в когтях...">
+      <label for="prompt">Описание</label>
+      <input id="prompt" type="text" placeholder="Например: орёл в полёте крепко держит рыбу в когтях...">
     </div>
 
     <div class="row">
-      <label for="clientToken">Client token (web-доступ)</label>
-      <input id="clientToken" type="text" placeholder="Токен выдается админом через /set_web_token">
+      <label for="clientToken">Код доступа</label>
+      <input id="clientToken" type="text" placeholder="Приходит в ссылке из Telegram (/web)">
     </div>
 
     <div class="grid">
@@ -191,29 +191,23 @@
         <input id="inputReference" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
       </div>
       <div class="row" id="inputReferencesRow" style="display:none;">
-        <label for="inputReferences">Veo referenceImages (до 3, опционально)</label>
+        <label for="inputReferences">Дополнительные фото (опционально)</label>
         <input id="inputReferences" type="file" multiple accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
       </div>
       <div class="row" id="inputReferenceTypeRow" style="display:none;">
-        <label for="inputReferenceType">Veo referenceType</label>
+        <label for="inputReferenceType">Тип фото</label>
         <select id="inputReferenceType">
-          <option value="asset">asset</option>
-          <option value="style">style</option>
+          <option value="asset">объект</option>
+          <option value="style">стиль</option>
         </select>
       </div>
-      <div class="row" id="remixSourceRow">
-        <label for="remixSourceId">Remix source video_id (Veo не поддерживает)</label>
-        <input id="remixSourceId" type="text" placeholder="недоступно для Veo 3.1 Fast" disabled>
-      </div>
+      <input id="remixSourceId" type="hidden" value="">
     </div>
 
+    <input type="hidden" id="provider" value="veo">
+    <input type="hidden" id="model" value="google/veo-3.1-fast">
+
     <div class="grid">
-      <div class="row">
-        <label for="provider">Провайдер</label>
-        <select id="provider">
-          <option value="veo">veo</option>
-        </select>
-      </div>
       <div class="row">
         <label for="seconds">Длительность</label>
         <select id="seconds">
@@ -223,19 +217,12 @@
         </select>
       </div>
       <div class="row">
-        <label for="model">Модель</label>
-        <select id="model">
-          <option value="google/veo-3.1-fast">google/veo-3.1-fast</option>
+        <label for="size">Формат</label>
+        <select id="size">
+          <option value="1280x720">Горизонтальное 16:9</option>
+          <option value="720x1280">Вертикальное 9:16</option>
         </select>
       </div>
-    </div>
-
-    <div class="row">
-      <label for="size">Размер</label>
-      <select id="size">
-        <option value="1280x720">1280x720 (720p)</option>
-        <option value="720x1280">720x1280 (720p)</option>
-      </select>
     </div>
 
     <div class="row">
@@ -243,10 +230,10 @@
     </div>
 
     <div class="stats">
-      <div class="chip">Task ID: <span id="taskId">—</span></div>
+      <div class="chip" id="taskIdChip" style="display:none;">Задача: <span id="taskId">—</span></div>
       <div class="chip">Статус: <span id="status">ожидание</span></div>
       <div class="chip">Баланс: <span id="creditsBalance">—</span></div>
-      <div class="chip">Списание: <span id="creditsNeed">—</span></div>
+      <div class="chip">Стоимость: <span id="creditsNeed">—</span></div>
     </div>
     <div id="providerNotice" class="error" style="display:none;"></div>
 
@@ -282,6 +269,7 @@
     const inputReferenceTypeRowEl = document.getElementById("inputReferenceTypeRow");
     const remixSourceIdEl = document.getElementById("remixSourceId");
     const remixSourceRowEl = document.getElementById("remixSourceRow");
+    const taskIdChipEl = document.getElementById("taskIdChip");
     const generateBtn = document.getElementById("generateBtn");
     const taskIdEl = document.getElementById("taskId");
     const statusEl = document.getElementById("status");
@@ -373,8 +361,30 @@
       progressBar.textContent = `${v}%`;
     }
 
+    function statusLabel(text) {
+      const map = {
+        queued: "в очереди",
+        in_progress: "генерация",
+        completed: "готово",
+        failed: "ошибка",
+        unknown: "ожидание",
+        ожидание: "ожидание",
+      };
+      return map[text] || text;
+    }
+
+    function secondsLabel(seconds) {
+      return `${seconds} сек`;
+    }
+
+    function sizeLabel(size) {
+      if (size === "1280x720") return "Горизонтальное 16:9";
+      if (size === "720x1280") return "Вертикальное 9:16";
+      return size;
+    }
+
     function setStatus(text, isError = false) {
-      statusEl.textContent = text;
+      statusEl.textContent = statusLabel(text);
       statusEl.className = isError ? "error" : "";
     }
 
@@ -439,12 +449,13 @@
       return ({4: 1, 6: 2, 8: 2}[seconds] || 1);
     }
 
-    function refillSelect(selectEl, values, selectedValue) {
+    function refillSelect(selectEl, values, selectedValue, labelFn) {
+      if (!selectEl || selectEl.tagName !== "SELECT") return;
       selectEl.innerHTML = "";
       values.forEach((v) => {
         const option = document.createElement("option");
         option.value = String(v);
-        option.textContent = String(v);
+        option.textContent = labelFn ? labelFn(v) : String(v);
         selectEl.appendChild(option);
       });
       if (selectedValue && values.map(String).includes(String(selectedValue))) {
@@ -456,13 +467,19 @@
 
     function applyProviderCapabilities(providerName) {
       const caps = providerCaps[providerName] || providerCaps.veo;
-      refillSelect(secondsEl, caps.allowed_seconds, secondsEl.value);
-      refillSelect(modelEl, caps.allowed_models, modelEl.value);
-      refillSelect(sizeEl, caps.allowed_sizes, sizeEl.value);
+      if (providerEl) providerEl.value = providerName || providerEl.value || "veo";
+      if (modelEl && caps.allowed_models && caps.allowed_models.length) {
+        if (!caps.allowed_models.map(String).includes(String(modelEl.value))) {
+          modelEl.value = String(caps.allowed_models[0]);
+        }
+      }
+      refillSelect(secondsEl, caps.allowed_seconds, secondsEl.value, secondsLabel);
+      refillSelect(sizeEl, caps.allowed_sizes, sizeEl.value, sizeLabel);
       if (remixSourceRowEl) {
         remixSourceRowEl.style.display = caps.supports_remix ? "block" : "none";
-        remixSourceIdEl.disabled = !caps.supports_remix;
-        if (!caps.supports_remix) remixSourceIdEl.value = "";
+      }
+      if (remixSourceIdEl && !caps.supports_remix) {
+        remixSourceIdEl.value = "";
       }
       const supportsRefs = !!caps.supports_reference_images;
       inputReferencesRowEl.style.display = supportsRefs ? "block" : "none";
@@ -481,7 +498,7 @@
       generateBtn.disabled = isStub;
       if (isStub) {
         providerNoticeEl.style.display = "block";
-        providerNoticeEl.textContent = caps.stub_message || `Provider "${providerName}" пока в режиме заглушки. Запуск генерации временно отключен.`;
+        providerNoticeEl.textContent = "Генерация временно недоступна. Попробуйте позже.";
       } else {
         providerNoticeEl.style.display = "none";
         providerNoticeEl.textContent = "";
@@ -497,10 +514,11 @@
         providerCaps = data.providers;
         const names = Object.keys(providerCaps);
         if (!names.length) throw new Error("providers пуст");
-        refillSelect(providerEl, names, data.default_provider || "veo");
-        applyProviderCapabilities(providerEl.value);
+        const chosen = data.default_provider || names[0] || "veo";
+        if (providerEl) providerEl.value = chosen;
+        applyProviderCapabilities(chosen);
       } catch (_err) {
-        refillSelect(providerEl, ["veo"], "veo");
+        if (providerEl) providerEl.value = "veo";
         applyProviderCapabilities("veo");
       }
     }
@@ -523,7 +541,7 @@
         if (data.trial_enabled) {
           const left = Number(data.trial_remaining || 0);
           const limit = Number(data.trial_limit || 0);
-          creditsBalanceEl.textContent += ` • trial: ${left}/${limit}`;
+          creditsBalanceEl.textContent += ` • бесплатно: ${left}/${limit}`;
         }
       } catch (_err) {
         creditsBalanceEl.textContent = "ошибка";
@@ -586,7 +604,7 @@
     async function loadPaymentHistory() {
       const clientToken = clientTokenEl.value.trim();
       if (!clientToken) {
-        paymentHistoryBoxEl.textContent = "История платежей: введи client token.";
+        paymentHistoryBoxEl.textContent = "История платежей: сначала введите код доступа.";
         return;
       }
       try {
@@ -657,7 +675,7 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Ошибка получения статуса");
 
-        taskIdEl.textContent = taskId;
+        if (taskIdEl) taskIdEl.textContent = taskId;
         setProgress(data.progress || 0);
         setStatus(data.status || "unknown");
         errorBox.textContent = "";
@@ -702,8 +720,8 @@
       const prompt = promptEl.value.trim();
       const clientToken = clientTokenEl.value.trim();
       const remixSourceVideoId = remixSourceIdEl.value.trim();
-      if (!prompt) return (errorBox.textContent = "Введите prompt");
-      if (!clientToken) return (errorBox.textContent = "Введите client token");
+      if (!prompt) return (errorBox.textContent = "Введите описание ролика");
+      if (!clientToken) return (errorBox.textContent = "Введите код доступа");
 
       localStorage.setItem("web_client_token", clientToken);
       errorBox.textContent = "";
@@ -763,7 +781,7 @@
 
     buyCreditsBtn.addEventListener("click", async () => {
       const clientToken = clientTokenEl.value.trim();
-      if (!clientToken) return (paymentBoxEl.textContent = "Сначала введи client token.");
+      if (!clientToken) return (paymentBoxEl.textContent = "Сначала введите код доступа.");
       const packageId = paymentPackageEl.value;
       if (!packageId) return (paymentBoxEl.textContent = "Выбери пакет.");
       try {
@@ -789,14 +807,13 @@
 
     checkPaymentBtn.addEventListener("click", async () => {
       const clientToken = clientTokenEl.value.trim();
-      if (!clientToken) return (paymentBoxEl.textContent = "Сначала введи client token.");
+      if (!clientToken) return (paymentBoxEl.textContent = "Сначала введите код доступа.");
       if (!lastPaymentId) return (paymentBoxEl.textContent = "Сначала создай платеж.");
       paymentBoxEl.textContent = "Проверяю статус платежа...";
       await pollPaymentStatus(lastPaymentId, clientToken);
     });
 
-    providerEl.addEventListener("change", () => applyProviderCapabilities(providerEl.value || "veo"));
-    [secondsEl, modelEl].forEach((el) => el.addEventListener("change", renderNeedCredits));
+    secondsEl.addEventListener("change", renderNeedCredits);
     clientTokenEl.addEventListener("blur", () => {
       localStorage.setItem("web_client_token", clientTokenEl.value.trim());
       refreshCredits();
@@ -819,7 +836,7 @@
     restoreLastPayment();
     loadPaymentHistory();
     if (currentTaskId) {
-      taskIdEl.textContent = currentTaskId;
+      if (taskIdEl) taskIdEl.textContent = currentTaskId;
       startPolling(currentTaskId);
     }
   </script>
