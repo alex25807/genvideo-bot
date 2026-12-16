@@ -35,24 +35,33 @@ class VeoProviderAdapter(VideoProvider):
             allowed_seconds=ALLOWED_SECONDS,
             allowed_models=allowed_models(),
             allowed_sizes=ALLOWED_SIZES,
-            supports_reference_images=False,
-            max_reference_images=0,
-            supported_reference_types=(),
+            supports_reference_images=True,
+            max_reference_images=1,
+            supported_reference_types=("asset",),
             is_stub=False,
         )
 
     def create(self, request: VideoRequest) -> ProviderJobRef:
-        if request.input_reference_paths:
+        first_frame = request.input_reference_path
+        extra_refs = list(request.input_reference_paths or [])
+        if first_frame and extra_refs:
             raise VeoError(
-                "Текущая модель Veo 3.1 Fast принимает одно референс-изображение "
-                "(первый кадр), не набор referenceImages."
+                "Нельзя передавать одновременно input_reference и input_reference_paths",
+                stage="create",
             )
+        if extra_refs:
+            if len(extra_refs) > 1:
+                raise VeoError(
+                    "Veo 3.1 Fast принимает одно фото как первый кадр.",
+                    stage="create",
+                )
+            first_frame = extra_refs[0]
         payload = self.client.create_video(
             prompt=request.prompt,
             seconds=request.seconds,
             model=resolve_video_model(request.model),
             size=request.size,
-            input_reference_path=request.input_reference_path,
+            input_reference_path=first_frame,
         )
         external_id = payload.get("id")
         if not external_id:
@@ -91,7 +100,15 @@ class VeoProviderAdapter(VideoProvider):
         )
 
     def download(self, job: ProviderJobRef, output_path: str) -> ProviderResult:
-        self.client.download_video(job.external_id, output_path=output_path)
+        status_payload = None
+        extra = job.metadata or {}
+        if isinstance(extra.get("last_status"), dict):
+            status_payload = extra["last_status"]
+        self.client.download_video(
+            job.external_id,
+            output_path=output_path,
+            status_payload=status_payload,
+        )
         return ProviderResult(file_path=output_path, raw={"video_id": job.external_id})
 
     def remix(self, source_id: str, prompt: str) -> ProviderJobRef:

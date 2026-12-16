@@ -43,7 +43,6 @@ from billing import (
     update_payment as billing_update_payment,
 )
 from payments_tbank import TBankClient
-from providers import VideoRequest
 from services import (
     build_orchestrator,
     ensure_provider_available,
@@ -56,10 +55,14 @@ from paths import (
     billing_db_path as resolve_billing_db_path,
     ensure_persistent_data_dir,
     telegram_input_ref_dir as resolve_telegram_input_ref_dir,
+    telegram_jobs_db_path as resolve_telegram_jobs_db_path,
 )
+from providers import ProviderJobRef, VideoRequest
 from sora_client import SoraClient, SoraError
 from telegram_integration import make_telegram_progress_callback
-from veo_client import resolve_video_model
+from telegram_jobs import get_job as jobs_get, init_jobs, is_recoverable, save_job
+from user_errors import compact_generation_error, technical_error_text
+from veo_client import VeoError, resolve_video_model
 
 load_dotenv()
 
@@ -260,6 +263,7 @@ def build_help(*, include_admin: bool = False) -> str:
         "Как пользоваться:\n"
         "1) Выберите режим: «Генерировать в боте» или «Открыть веб».\n"
         "2) Напишите, какое видео нужно, и выберите длительность и формат.\n"
+        "   Можно прислать одно фото — оно станет первым кадром ролика.\n"
         "3) Нажмите «Запустить» и дождитесь готового ролика.\n\n"
         "Команды:\n"
         "/credits — баланс кредитов\n"
@@ -288,6 +292,7 @@ def build_welcome() -> str:
         "Ваши действия:\n"
         "1️⃣ Выберите режим: 🤖 в боте или 🌐 в вебе.\n"
         "2️⃣ Напишите идею ролика и выберите длительность и формат.\n"
+        "   Можно прислать фото — оно станет первым кадром.\n"
         "3️⃣ Запустите генерацию и получите готовое видео.\n\n"
         "✅ Что умею:\n"
         "• генерировать видео в Telegram и через веб;\n"
@@ -362,24 +367,6 @@ def extract_available_balance(balance_data: dict) -> Optional[float]:
     if isinstance(value, (int, float)):
         return float(value)
     return None
-
-
-def compact_generation_error(err: Exception | str, max_len: int = 600) -> str:
-    text = str(err or "").strip()
-    low = text.lower()
-
-    if "превышено время ожидания" in low or "timeout" in low:
-        return "Генерация заняла слишком много времени и была остановлена. Кредиты вернутся, если списание уже было."
-    if any(token in low for token in ("moderat", "safety", "policy", "blocked", "prohibited", "nsfw")):
-        return "Запрос отклонён модерацией. Измените описание и попробуйте снова."
-    if "service_disabled" in low or "generativelanguage.googleapis.com" in low:
-        return "Сервис генерации временно недоступен. Попробуйте позже."
-    if "api_key_invalid" in low or "api key not valid" in low or "proxyapi_key" in low:
-        return "Сервис генерации сейчас недоступен. Попробуйте позже."
-
-    if len(text) > max_len:
-        return text[:max_len].rstrip() + " ...[сообщение сокращено]"
-    return text
 
 
 def parse_payment_packages() -> list[dict]:
@@ -567,9 +554,11 @@ def main() -> None:
     trial_free_generations = int(os.getenv("TRIAL_FREE_GENERATIONS", "3"))
     ensure_persistent_data_dir()
     billing_db_path = resolve_billing_db_path()
+    jobs_db_path = resolve_telegram_jobs_db_path()
     default_new_chat_credits = int(os.getenv("DEFAULT_NEW_CHAT_CREDITS", "20"))
     input_ref_dir = resolve_telegram_input_ref_dir()
     input_ref_dir.mkdir(parents=True, exist_ok=True)
+    init_jobs(jobs_db_path)
     payment_packages = parse_payment_packages()
     tbank_terminal_key = (os.getenv("TBANK_TERMINAL_KEY") or "").strip()
     tbank_password = (os.getenv("TBANK_PASSWORD") or "").strip()
@@ -615,7 +604,10 @@ def main() -> None:
     running_jobs: Dict[int, bool] = {}
     cancel_requested: Dict[int, bool] = {}
     last_prompt_by_chat: Dict[int, str] = {}
+    last_settings_by_chat: Dict[int, dict] = {}
     active_video_id: Dict[int, str] = {}
+    last_error_by_chat: Dict[int, dict] = {}
+    pending_photo_by_chat: Dict[int, str] = {}
     admin_pending_input: Dict[int, dict] = {}
     lock = threading.Lock()
     init_billing(billing_db_path)
@@ -831,11 +823,31 @@ def main() -> None:
 
     def admin_text(target_chat_id: int) -> str:
         balance = get_credits(target_chat_id)
-        return (
-            "Админ-панель кредитов\n"
-            f"target_chat_id: {target_chat_id}\n"
-            f"Текущий баланс: {balance}"
-        )
+        lines = [
+            "Админ-панель кредитов",
+            f"target_chat_id: {target_chat_id}",
+            f"Текущий баланс: {balance}",
+        ]
+        job = jobs_get(jobs_db_path, target_chat_id)
+        if job:
+            lines.append(
+                "Последняя задача: "
+                f"video_id={job.get('video_id') or '-'} "
+                f"status={job.get('status') or '-'} "
+                f"charged={job.get('charged_credits') or 0} "
+                f"refunded={int(bool(job.get('credits_refunded')))}"
+            )
+            if job.get("last_error"):
+                lines.append(f"job_error: {job.get('last_error')}")
+        err = last_error_by_chat.get(target_chat_id)
+        if err:
+            lines.append(
+                "Last error: "
+                f"stage={err.get('stage') or '-'} "
+                f"video_id={err.get('video_id') or '-'} "
+                f"{err.get('technical') or ''}"
+            )
+        return "\n".join(lines)
 
     def get_settings(chat_id: int) -> dict:
         with lock:
@@ -914,8 +926,6 @@ def main() -> None:
     def set_running(chat_id: int, value: bool) -> None:
         with lock:
             running_jobs[chat_id] = value
-            if not value:
-                active_video_id.pop(chat_id, None)
 
     def request_cancel(chat_id: int) -> None:
         with lock:
@@ -931,6 +941,28 @@ def main() -> None:
     def set_active_video_id(chat_id: int, video_id: str) -> None:
         with lock:
             active_video_id[chat_id] = video_id
+
+    def remember_error(
+        chat_id: int,
+        err: Exception | str,
+        *,
+        stage: str | None = None,
+        video_id: str | None = None,
+    ) -> None:
+        technical = technical_error_text(err)
+        resolved_stage = stage or getattr(err, "stage", None) or "unknown"
+        payload = {
+            "stage": resolved_stage,
+            "technical": technical[:2000],
+            "video_id": video_id or "",
+            "ts": int(time.time()),
+        }
+        with lock:
+            last_error_by_chat[chat_id] = payload
+        print(
+            f"[ERROR] chat={chat_id} stage={resolved_stage} video_id={video_id or '-'}: {technical}",
+            flush=True,
+        )
 
     def create_or_update_draft(chat_id: int, prompt: str) -> dict:
         old_paths: list[str] = []
@@ -1021,15 +1053,57 @@ def main() -> None:
             except Exception:
                 pass
 
+    def _provider_accepts_first_frame(caps) -> bool:
+        if caps is None:
+            return False
+        if caps.supports_input_reference:
+            return True
+        return bool(caps.supports_reference_images and int(caps.max_reference_images or 0) > 0)
+
+    def _max_reference_images(caps) -> int:
+        if caps is None:
+            return 0
+        if caps.supports_input_reference and int(caps.max_reference_images or 0) <= 0:
+            return 1
+        return int(caps.max_reference_images or 0)
+
+    def _download_chat_photo(chat_id: int, photo_sizes: list[dict]) -> Optional[Path]:
+        if not photo_sizes:
+            return None
+        best_photo = photo_sizes[-1]
+        file_id = best_photo.get("file_id")
+        if not file_id:
+            return None
+        file_path = tg.get_file_path(file_id)
+        suffix = Path(file_path).suffix or ".jpg"
+        local_name = f"{chat_id}_{int(time.time() * 1000)}{suffix}"
+        local_path = input_ref_dir / local_name
+        tg.download_file(file_path=file_path, target_path=local_path)
+        return local_path
+
+    def _attach_reference_path(chat_id: int, local_path: Path, replace: bool = True) -> list[str]:
+        with lock:
+            current = list(draft_reference_paths.get(chat_id, []))
+            old_paths = current if replace else []
+            current = [str(local_path)] if replace else current + [str(local_path)]
+            draft_reference_paths[chat_id] = current
+        if old_paths:
+            _cleanup_reference_paths([p for p in old_paths if p != str(local_path)])
+        return current
+
     def add_reference_image_for_draft(chat_id: int, photo_sizes: list[dict]) -> None:
         draft = get_draft(chat_id)
         if not draft:
-            tg.send_message(chat_id, "Сначала напишите описание ролика, затем пришлите фото.")
+            tg.send_message(
+                chat_id,
+                "Сначала напишите, что должно происходить в ролике — "
+                "фото станет первым кадром.",
+            )
             return
         settings = sanitize_settings(draft)
         provider = settings.get("provider", "veo")
         caps = provider_caps.get(provider) or provider_caps[default_provider]
-        if not caps.supports_reference_images:
+        if not _provider_accepts_first_frame(caps):
             tg.send_message(
                 chat_id,
                 "К этому ролику нельзя прикрепить фото. Запустите генерацию по тексту.",
@@ -1039,16 +1113,13 @@ def main() -> None:
             tg.send_message(chat_id, "Фото не распознано. Попробуй отправить изображение еще раз.")
             return
 
-        ref_type = settings.get("reference_image_type", "asset")
-        max_refs = int(caps.max_reference_images or 0)
+        max_refs = _max_reference_images(caps)
         if max_refs <= 0:
             tg.send_message(chat_id, "Сейчас нельзя прикрепить фото к этому ролику.")
             return
 
         with lock:
             existing = list(draft_reference_paths.get(chat_id, []))
-        if ref_type == "style":
-            max_refs = 1
         if len(existing) >= max_refs:
             tg.send_message(
                 chat_id,
@@ -1057,35 +1128,21 @@ def main() -> None:
             )
             return
 
-        best_photo = photo_sizes[-1]
-        file_id = best_photo.get("file_id")
-        if not file_id:
-            tg.send_message(chat_id, "Не удалось получить file_id изображения.")
-            return
-
         try:
-            file_path = tg.get_file_path(file_id)
-            suffix = Path(file_path).suffix or ".jpg"
-            local_name = f"{chat_id}_{int(time.time() * 1000)}{suffix}"
-            local_path = input_ref_dir / local_name
-            tg.download_file(file_path=file_path, target_path=local_path)
-            with lock:
-                current = list(draft_reference_paths.get(chat_id, []))
-                if ref_type == "style":
-                    old_paths = current
-                    current = [str(local_path)]
-                else:
-                    old_paths = []
-                    current.append(str(local_path))
-                draft_reference_paths[chat_id] = current
-            _cleanup_reference_paths(old_paths)
+            local_path = _download_chat_photo(chat_id, photo_sizes)
+            if local_path is None:
+                tg.send_message(chat_id, "Не удалось получить фото. Попробуйте ещё раз.")
+                return
+            current = _attach_reference_path(chat_id, local_path, replace=True)
             render_draft_ui(chat_id)
             tg.send_message(
                 chat_id,
-                f"Фото добавлено ({len(current)}/{max_refs}).",
+                "Фото будет первым кадром ролика. "
+                f"Референс: {len(current)} фото.",
             )
         except Exception as exc:
-            tg.send_message(chat_id, f"Не удалось загрузить фото: {exc}")
+            remember_error(chat_id, exc, stage="photo_download")
+            tg.send_message(chat_id, "Не удалось загрузить фото. Попробуйте отправить изображение ещё раз.")
 
     def refs_summary(chat_id: int) -> str:
         draft = get_draft(chat_id)
@@ -1105,6 +1162,22 @@ def main() -> None:
         _cleanup_reference_paths(refs)
         return len(refs)
 
+    def persist_job(chat_id: int, **fields) -> None:
+        try:
+            save_job(jobs_db_path, chat_id, **fields)
+        except Exception as exc:
+            print(f"[WARN] Не удалось сохранить telegram job chat={chat_id}: {exc}", flush=True)
+
+    def job_settings_fields(prompt: str, settings: dict, charged_credits: int) -> dict:
+        return {
+            "provider": settings.get("provider", "veo"),
+            "prompt": prompt,
+            "seconds": settings.get("seconds", 4),
+            "model": settings.get("model"),
+            "size": settings.get("size"),
+            "charged_credits": charged_credits,
+        }
+
     def run_generation(
         chat_id: int,
         prompt: str,
@@ -1112,11 +1185,16 @@ def main() -> None:
         remix_source_video_id: Optional[str] = None,
         reference_paths: Optional[list[str]] = None,
         charged_credits: int = 0,
+        resume_video_id: Optional[str] = None,
     ) -> None:
         settings = sanitize_settings(settings)
         reference_paths = list(reference_paths or [])
         charged_credits = max(int(charged_credits or 0), 0)
-        refunded = False
+        existing_job = jobs_get(jobs_db_path, chat_id) or {}
+        already_refunded = bool(resume_video_id) and bool(existing_job.get("credits_refunded"))
+        refunded = already_refunded
+        recoverable = bool(resume_video_id)
+        last_video_id = {"value": resume_video_id or ""}
         caps = validate_generation_params(
             orchestrator=orchestrator,
             provider=settings["provider"],
@@ -1134,6 +1212,7 @@ def main() -> None:
             settings=settings,
             rate_veo31=rate_veo31,
         )
+        first_frame = reference_paths[0] if reference_paths else None
         try:
             try:
                 balance_before = extract_available_balance(client.get_balance())
@@ -1142,15 +1221,26 @@ def main() -> None:
 
             progress_message_id = tg.send_message(
                 chat_id,
-                "Генерация видео началась...",
+                (
+                    "Повторяю получение готового видео..."
+                    if resume_video_id
+                    else "Генерация видео началась..."
+                ),
                 reply_markup=control_keyboard(),
             )
             output_path = Path(f"video_{chat_id}_{int(time.time())}.mp4")
-            last_video_id = {"value": "pending"}
 
             def on_job_created(video_id: str, status: str) -> None:
                 last_video_id["value"] = video_id
                 set_active_video_id(chat_id, video_id)
+                persist_job(
+                    chat_id,
+                    video_id=video_id,
+                    status=status or "queued",
+                    credits_refunded=refunded,
+                    last_error="",
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
                 if progress_message_id is not None:
                     tg.edit_message(
                         chat_id,
@@ -1169,12 +1259,21 @@ def main() -> None:
                     )
 
             on_progress = make_telegram_progress_callback(sender=sender, min_step=5)
-            if remix_source_video_id:
+            if resume_video_id:
+                job = ProviderJobRef(
+                    provider=settings.get("provider", "veo"),
+                    external_id=resume_video_id,
+                    status="queued",
+                    metadata={},
+                )
+                on_job_created(job.external_id, job.status)
+            elif remix_source_video_id:
                 job = orchestrator.start_remix(
                     provider_name=settings.get("provider", "veo"),
                     source_video_id=remix_source_video_id,
                     prompt=prompt,
                 )
+                on_job_created(job.external_id, job.status)
             else:
                 job = orchestrator.start_generation(
                     VideoRequest(
@@ -1183,11 +1282,11 @@ def main() -> None:
                         seconds=settings["seconds"],
                         model=settings["model"],
                         size=settings["size"],
-                        input_reference_paths=reference_paths or None,
+                        input_reference_path=first_frame,
                         reference_image_type=settings.get("reference_image_type", "asset"),
                     )
                 )
-            on_job_created(job.external_id, job.status)
+                on_job_created(job.external_id, job.status)
             on_progress(0, job.status)
 
             try:
@@ -1198,16 +1297,66 @@ def main() -> None:
                     on_progress=lambda s, p, e: on_progress(p, s),
                     should_cancel=lambda: consume_cancel(chat_id),
                 )
-            except (RuntimeError, TimeoutError) as exc:
+            except TimeoutError as exc:
+                persist_job(
+                    chat_id,
+                    video_id=last_video_id["value"] or resume_video_id,
+                    status="in_progress",
+                    last_error=technical_error_text(exc),
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
+                raise VeoError(
+                    str(exc),
+                    stage="poll",
+                    technical=repr(exc),
+                    recoverable=bool(last_video_id["value"]),
+                ) from exc
+            except RuntimeError as exc:
+                persist_job(
+                    chat_id,
+                    video_id=last_video_id["value"] or resume_video_id,
+                    status="canceled",
+                    last_error=technical_error_text(exc),
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
                 raise SoraError(str(exc)) from exc
             if status.status == "failed":
+                persist_job(
+                    chat_id,
+                    video_id=last_video_id["value"],
+                    status="failed",
+                    last_error=status.error or "failed",
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
                 raise SoraError(status.error or "Генерация видео не удалась")
 
-            result = orchestrator.download_result(
-                provider_name=settings.get("provider", "veo"),
-                job=job,
-                output_path=str(output_path),
+            persist_job(
+                chat_id,
+                video_id=last_video_id["value"],
+                status="completed",
+                **job_settings_fields(prompt, settings, charged_credits),
             )
+            recoverable = True
+            try:
+                result = orchestrator.download_result(
+                    provider_name=settings.get("provider", "veo"),
+                    job=job,
+                    output_path=str(output_path),
+                )
+            except Exception as exc:
+                persist_job(
+                    chat_id,
+                    video_id=last_video_id["value"],
+                    status="download_failed",
+                    last_error=technical_error_text(exc),
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
+                raise VeoError(
+                    "Не удалось получить видео из-за сбоя связи.",
+                    stage="download",
+                    technical=technical_error_text(exc),
+                    recoverable=True,
+                ) from exc
             path = Path(result.file_path)
             file_size_mb = path.stat().st_size / (1024 * 1024) if path.exists() else 0.0
             send_as_document = (
@@ -1218,25 +1367,45 @@ def main() -> None:
                 tg.edit_message(
                     chat_id,
                     progress_message_id,
-                    (
-                        "Видео готово. Загружаю в чат..."
-                    ),
+                    "Видео готово. Загружаю в чат...",
                     reply_markup=control_keyboard(),
                 )
 
-            tg.send_video(
-                chat_id=chat_id,
-                video_path=path,
-                caption=(
-                    "Видео готово.\n"
-                    + user_generation_summary(
-                        seconds=settings["seconds"],
-                        size=settings["size"],
-                        refs_count=len(reference_paths),
-                    )
-                ),
-                upload_timeout_sec=upload_timeout_sec,
-                send_as_document=send_as_document,
+            try:
+                tg.send_video(
+                    chat_id=chat_id,
+                    video_path=path,
+                    caption=(
+                        "Видео готово.\n"
+                        + user_generation_summary(
+                            seconds=settings["seconds"],
+                            size=settings["size"],
+                            refs_count=len(reference_paths),
+                        )
+                    ),
+                    upload_timeout_sec=upload_timeout_sec,
+                    send_as_document=send_as_document,
+                )
+            except Exception as exc:
+                persist_job(
+                    chat_id,
+                    video_id=last_video_id["value"],
+                    status="download_failed",
+                    last_error=technical_error_text(exc),
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
+                raise VeoError(
+                    "Не удалось отправить видео в Telegram из-за сбоя связи.",
+                    stage="telegram_upload",
+                    technical=technical_error_text(exc),
+                    recoverable=True,
+                ) from exc
+            persist_job(
+                chat_id,
+                video_id=last_video_id["value"],
+                status="sent",
+                last_error="",
+                **job_settings_fields(prompt, settings, charged_credits),
             )
             if progress_message_id is not None:
                 if balance_before is not None:
@@ -1259,10 +1428,24 @@ def main() -> None:
                     reply_markup=control_keyboard(),
                 )
 
-        except SoraError as exc:
-            err_text = compact_generation_error(exc)
+        except (SoraError, VeoError, Exception) as exc:
+            remember_error(
+                chat_id,
+                exc,
+                stage=getattr(exc, "stage", None),
+                video_id=last_video_id["value"] or resume_video_id,
+            )
+            video_id_now = last_video_id["value"] or resume_video_id
+            recoverable = bool(getattr(exc, "recoverable", False)) and bool(video_id_now)
+            provider_failed = isinstance(exc, SoraError) and not recoverable
+            should_refund = (
+                charged_credits > 0
+                and not refunded
+                and not already_refunded
+                and not recoverable
+            )
             refunded_balance: Optional[int] = None
-            if charged_credits > 0 and not refunded:
+            if should_refund:
                 try:
                     refunded_balance = refund_credits(
                         chat_id,
@@ -1270,8 +1453,27 @@ def main() -> None:
                         reason="telegram_generation_refund_failed",
                     )
                     refunded = True
+                    persist_job(
+                        chat_id,
+                        video_id=video_id_now,
+                        status="failed",
+                        credits_refunded=True,
+                        last_error=technical_error_text(exc),
+                        **job_settings_fields(prompt, settings, charged_credits),
+                    )
                 except Exception:
                     refunded_balance = None
+            elif recoverable:
+                persist_job(
+                    chat_id,
+                    video_id=video_id_now,
+                    status="download_failed" if getattr(exc, "stage", "") in {
+                        "download",
+                        "telegram_upload",
+                    } else (existing_job.get("status") or "in_progress"),
+                    last_error=technical_error_text(exc),
+                    **job_settings_fields(prompt, settings, charged_credits),
+                )
             extra = ""
             if balance_before is not None:
                 try:
@@ -1281,37 +1483,26 @@ def main() -> None:
                         extra = f"\nНа попытку израсходовано: {spent_rub:.2f} руб."
                 except Exception:
                     pass
-            if not extra:
+            if not extra and not recoverable:
                 extra = f"\nОриентировочная стоимость попытки: ~{estimated_spent_rub:.2f} ₽."
+            err_text = compact_generation_error(
+                exc,
+                refunded=refunded and should_refund,
+                recoverable=recoverable,
+            )
             refund_line = ""
-            if refunded_balance is not None:
+            if refunded_balance is not None and "Кредиты возвращены" not in err_text:
                 refund_line = (
                     f"\nКредиты возвращены: +{charged_credits}. "
                     f"Баланс: {refunded_balance}."
                 )
-            tg.send_message(
-                chat_id,
-                f"Генерация не удалась: {err_text}{refund_line}{extra}",
-                reply_markup=control_keyboard(),
-            )
-        except Exception as exc:
-            err_text = compact_generation_error(exc)
-            refund_line = ""
-            if charged_credits > 0 and not refunded:
-                try:
-                    refunded_balance = refund_credits(
-                        chat_id,
-                        charged_credits,
-                        reason="telegram_generation_refund_exception",
-                    )
-                    refunded = True
-                    refund_line = (
-                        f"\nКредиты возвращены: +{charged_credits}. "
-                        f"Баланс: {refunded_balance}."
-                    )
-                except Exception:
-                    pass
-            tg.send_message(chat_id, f"Ошибка: {err_text}{refund_line}")
+            elif refunded_balance is not None:
+                refund_line = f" Баланс: {refunded_balance}."
+            if provider_failed:
+                user_msg = f"{err_text}{refund_line}{extra}"
+            else:
+                user_msg = f"{err_text}{refund_line}"
+            tg.send_message(chat_id, user_msg, reply_markup=control_keyboard())
         finally:
             set_running(chat_id, False)
             _cleanup_reference_paths(reference_paths)
@@ -1598,17 +1789,51 @@ def main() -> None:
             return
 
         last_prompt_by_chat[chat_id] = prompt
+        pending_path = None
+        with lock:
+            pending_path = pending_photo_by_chat.pop(chat_id, None)
         create_or_update_draft(chat_id, prompt)
+        if pending_path:
+            _attach_reference_path(chat_id, Path(pending_path), replace=True)
         render_draft_ui(chat_id)
+        if pending_path:
+            tg.send_message(chat_id, "Фото будет первым кадром ролика.")
 
-    def handle_photo(chat_id: int, photo_sizes: list[dict]) -> None:
+    def handle_photo(chat_id: int, photo_sizes: list[dict], caption: str = "") -> None:
         if allowed_chat_id is not None and chat_id != allowed_chat_id:
             tg.send_message(chat_id, "Доступ к боту ограничен.")
             return
         if is_running(chat_id):
             tg.send_message(chat_id, "Генерация уже идет. Дождись завершения текущего задания.")
             return
-        add_reference_image_for_draft(chat_id, photo_sizes)
+        caption = (caption or "").strip()
+        draft = get_draft(chat_id)
+        if draft:
+            add_reference_image_for_draft(chat_id, photo_sizes)
+            return
+        if caption:
+            last_prompt_by_chat[chat_id] = caption
+            create_or_update_draft(chat_id, caption)
+            add_reference_image_for_draft(chat_id, photo_sizes)
+            return
+        try:
+            local_path = _download_chat_photo(chat_id, photo_sizes)
+            if local_path is None:
+                tg.send_message(chat_id, "Не удалось получить фото. Попробуйте ещё раз.")
+                return
+            with lock:
+                old = pending_photo_by_chat.get(chat_id)
+                pending_photo_by_chat[chat_id] = str(local_path)
+            if old and old != str(local_path):
+                _cleanup_reference_paths([old])
+            tg.send_message(
+                chat_id,
+                "Фото получено. Напишите, что должно происходить в ролике — "
+                "использую его как первый кадр.",
+            )
+        except Exception as exc:
+            remember_error(chat_id, exc, stage="photo_download")
+            tg.send_message(chat_id, "Не удалось загрузить фото. Попробуйте отправить изображение ещё раз.")
 
     def handle_callback(callback_query: dict) -> None:
         callback_id = callback_query.get("id")
@@ -1770,11 +1995,57 @@ def main() -> None:
             if is_running(chat_id):
                 tg.send_message(chat_id, "Сначала дождись завершения текущей генерации.")
                 return
-            prompt = last_prompt_by_chat.get(chat_id)
+            saved_job = jobs_get(jobs_db_path, chat_id)
+            if is_recoverable(saved_job):
+                prompt = str(saved_job.get("prompt") or last_prompt_by_chat.get(chat_id) or "")
+                settings = sanitize_settings(
+                    {
+                        "provider": saved_job.get("provider") or default_provider,
+                        "seconds": saved_job.get("seconds") or default_seconds,
+                        "model": saved_job.get("model") or default_model,
+                        "size": saved_job.get("size") or default_size,
+                        "reference_image_type": "asset",
+                    }
+                )
+                if not prompt:
+                    tg.send_message(chat_id, "Нет предыдущего описания. Напишите, какое видео нужно.")
+                    return
+                last_prompt_by_chat[chat_id] = prompt
+                last_settings_by_chat[chat_id] = settings
+                tg.send_message(
+                    chat_id,
+                    "Повторяю получение того же видео. Кредиты повторно не списываю.",
+                    reply_markup=control_keyboard(),
+                )
+                threading.Thread(
+                    target=run_generation,
+                    kwargs={
+                        "chat_id": chat_id,
+                        "prompt": prompt,
+                        "settings": settings,
+                        "charged_credits": 0,
+                        "resume_video_id": str(saved_job.get("video_id")),
+                    },
+                    daemon=True,
+                ).start()
+                return
+            prompt = last_prompt_by_chat.get(chat_id) or (
+                str(saved_job.get("prompt")) if saved_job else ""
+            )
             if not prompt:
                 tg.send_message(chat_id, "Нет предыдущего описания. Напишите, какое видео нужно.")
                 return
-            settings = get_settings(chat_id)
+            settings = last_settings_by_chat.get(chat_id) or get_settings(chat_id)
+            if saved_job:
+                settings = sanitize_settings(
+                    {
+                        "provider": saved_job.get("provider") or settings.get("provider"),
+                        "seconds": saved_job.get("seconds") or settings.get("seconds"),
+                        "model": saved_job.get("model") or settings.get("model"),
+                        "size": saved_job.get("size") or settings.get("size"),
+                        "reference_image_type": settings.get("reference_image_type", "asset"),
+                    }
+                )
             block_reason = provider_block_reason(settings)
             if block_reason:
                 tg.send_message(chat_id, block_reason)
@@ -1798,7 +2069,12 @@ def main() -> None:
             )
             threading.Thread(
                 target=run_generation,
-                args=(chat_id, prompt, settings, None, None, 0 if used_trial else need),
+                kwargs={
+                    "chat_id": chat_id,
+                    "prompt": prompt,
+                    "settings": settings,
+                    "charged_credits": 0 if used_trial else need,
+                },
                 daemon=True,
             ).start()
             return
@@ -1927,6 +2203,7 @@ def main() -> None:
                 return
             update_settings(chat_id, **settings)
             last_prompt_by_chat[chat_id] = draft["prompt"]
+            last_settings_by_chat[chat_id] = dict(settings)
             clear_draft(chat_id, delete_files=False)
             tg.send_message(
                 chat_id,
@@ -1945,14 +2222,13 @@ def main() -> None:
             )
             threading.Thread(
                 target=run_generation,
-                args=(
-                    chat_id,
-                    last_prompt_by_chat[chat_id],
-                    settings,
-                    None,
-                    draft_refs,
-                    0 if used_trial else need,
-                ),
+                kwargs={
+                    "chat_id": chat_id,
+                    "prompt": last_prompt_by_chat[chat_id],
+                    "settings": settings,
+                    "reference_paths": draft_refs,
+                    "charged_credits": 0 if used_trial else need,
+                },
                 daemon=True,
             ).start()
             return
@@ -2046,7 +2322,11 @@ def main() -> None:
                             if chat_id is None:
                                 pass
                             elif photo_sizes:
-                                handle_photo(chat_id, photo_sizes)
+                                handle_photo(
+                                    chat_id,
+                                    photo_sizes,
+                                    caption=message.get("caption") or "",
+                                )
                             else:
                                 handle_text(chat_id, text)
                     next_offset = uid + 1

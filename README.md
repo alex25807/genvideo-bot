@@ -11,6 +11,7 @@
 - Провайдер генерации: `veo` (Veo 3.1 Fast через ProxyAPI `/v1/videos`)
 - Прогресс генерации в Telegram
 - Отправка готового `video.mp4` в чат
+- Если готовое видео не удалось скачать, «Повторить» забирает тот же ролик без нового списания
 - Показ стоимости генерации:
   - точной (через метод баланса ProxyAPI),
   - или оценочной (если у ключа нет доступа к балансу)
@@ -276,6 +277,7 @@ APP_BASE_URL=https://your-service.up.railway.app
 | Задачи web | `/data/web_tasks.db` |
 | Сгенерированные видео | `/data/web_videos` |
 | Референс-фото Telegram | `/data/telegram_input_refs` |
+| Последняя задача Telegram (id видео ProxyAPI) | `/data/telegram_jobs.db` |
 
 Явно то же самое (если хотите зафиксировать):
 
@@ -286,6 +288,7 @@ DATA_DIR=/data
 # WEB_TASKS_DB_PATH=/data/web_tasks.db
 # WEB_OUTPUT_DIR=/data/web_videos
 # TELEGRAM_INPUT_REF_DIR=/data/telegram_input_refs
+# TELEGRAM_JOBS_DB_PATH=/data/telegram_jobs.db
 ```
 
 `DATA_DIR` имеет приоритет над `RAILWAY_VOLUME_MOUNT_PATH`. Любой явный `*_PATH` / `WEB_OUTPUT_DIR` / `TELEGRAM_INPUT_REF_DIR` имеет приоритет над `DATA_DIR`.

@@ -67,6 +67,7 @@ from paths import (
 )
 from sora_client import SoraError
 from sqlite_util import connect_sqlite
+from user_errors import compact_generation_error, technical_error_text
 from veo_client import resolve_video_model
 
 load_dotenv()
@@ -797,7 +798,7 @@ def _try_reconcile_task(task_id: str, task: dict) -> dict:
     пытаемся дожать статус и скачать файл по video_id.
     """
     status = (task.get("status") or "").strip().lower()
-    if status not in {"queued", "in_progress"}:
+    if status not in {"queued", "in_progress", "download_failed"}:
         return task
 
     video_id = (task.get("video_id") or "").strip()
@@ -819,21 +820,34 @@ def _try_reconcile_task(task_id: str, task: dict) -> dict:
 
     if provider_status.status == "failed":
         _refund_task_credits(task_id, reason="web_generation_refund_failed")
-        _set_task(task_id, status="failed", progress=0, error=provider_status.error or "Генерация не удалась")
+        _set_task(
+            task_id,
+            status="failed",
+            progress=0,
+            error=compact_generation_error(provider_status.error or "Генерация не удалась"),
+        )
         return _get_task(task_id)
 
     if provider_status.status == "completed":
         try:
             orch = _get_orchestrator()
             provider = orch.factory.get(provider_name)
-            provider.download(
-                ProviderJobRef(provider=provider_name, external_id=video_id),
-                output_path=str(file_path_raw),
-            )
+            job_ref = ProviderJobRef(provider=provider_name, external_id=video_id, metadata={})
+            if provider_status.raw:
+                job_ref.metadata["last_status"] = provider_status.raw
+            provider.download(job_ref, output_path=str(file_path_raw))
             _set_task(task_id, status="completed", progress=100, file_ready=True, error=None)
         except Exception as exc:
-            _refund_task_credits(task_id, reason="web_generation_refund_download_error")
-            _set_task(task_id, status="failed", progress=0, error=str(exc))
+            print(
+                f"[ERROR] web download task={task_id} video_id={video_id}: {technical_error_text(exc)}",
+                flush=True,
+            )
+            _set_task(
+                task_id,
+                status="download_failed",
+                progress=100,
+                error=compact_generation_error(exc, recoverable=True),
+            )
         return _get_task(task_id)
 
     fresh_progress = max(0, min(100, int(provider_status.progress or 0)))
@@ -874,6 +888,7 @@ def _health_snapshot() -> dict:
         "billing_db": data_paths["billing_db"],
         "web_tasks_db": data_paths["web_tasks_db"],
         "web_output_dir": data_paths["web_output_dir"],
+        "telegram_jobs_db": data_paths.get("telegram_jobs_db"),
     }
 
     overall_ok = all(v.get("ok", False) for v in checks.values())
@@ -940,6 +955,7 @@ def _worker_generate(
     remix_source_video_id: str | None = None,
 ) -> None:
     output_path = OUTPUT_DIR / f"{task_id}.mp4"
+    video_id: str | None = None
     _set_task(
         task_id,
         status="queued",
@@ -992,11 +1008,39 @@ def _worker_generate(
         _set_task(task_id, status="completed", progress=100, file_ready=True)
 
     except TimeoutError as exc:
-        _refund_task_credits(task_id, reason="web_generation_refund_timeout")
-        _set_task(task_id, status="failed", error=str(exc), progress=0)
+        print(f"[ERROR] web timeout task={task_id} video_id={video_id}: {exc}", flush=True)
+        if video_id:
+            _set_task(
+                task_id,
+                status="in_progress",
+                error=compact_generation_error(exc, recoverable=True),
+            )
+        else:
+            _refund_task_credits(task_id, reason="web_generation_refund_timeout")
+            _set_task(task_id, status="failed", error=compact_generation_error(exc), progress=0)
     except Exception as exc:
-        _refund_task_credits(task_id, reason="web_generation_refund_worker_error")
-        _set_task(task_id, status="failed", error=str(exc), progress=0)
+        print(
+            f"[ERROR] web worker task={task_id} video_id={video_id} "
+            f"{technical_error_text(exc)}",
+            flush=True,
+        )
+        recoverable = bool(video_id) and (
+            bool(getattr(exc, "recoverable", False))
+            or getattr(exc, "stage", None) in {"download", "poll", "telegram_upload"}
+            or not isinstance(exc, SoraError)
+        )
+        user_error = compact_generation_error(exc, recoverable=bool(video_id) and recoverable)
+        if recoverable and video_id and not isinstance(exc, SoraError):
+            _set_task(
+                task_id,
+                status="download_failed",
+                progress=100,
+                error=user_error,
+                video_id=video_id,
+            )
+        else:
+            _refund_task_credits(task_id, reason="web_generation_refund_worker_error")
+            _set_task(task_id, status="failed", error=user_error, progress=0)
     finally:
         if input_reference_path:
             try:

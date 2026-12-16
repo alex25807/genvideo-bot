@@ -80,6 +80,8 @@ class VideoOrchestrator:
             if status.status == "completed":
                 if on_progress and progress < 100:
                     on_progress(status.status, 100, "")
+                if isinstance(job.metadata, dict) and status.raw:
+                    job.metadata["last_status"] = status.raw
                 return status
 
             if status.status == "failed":

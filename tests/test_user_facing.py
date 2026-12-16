@@ -22,9 +22,9 @@ def _caps() -> ProviderCapabilities:
         allowed_seconds=(4, 6, 8),
         allowed_models=("google/veo-3.1-fast",),
         allowed_sizes=("1280x720", "720x1280"),
-        supports_reference_images=False,
-        max_reference_images=0,
-        supported_reference_types=(),
+        supports_reference_images=True,
+        max_reference_images=1,
+        supported_reference_types=("asset",),
         is_stub=False,
     )
 
@@ -123,6 +123,28 @@ class UserFacingCopyTests(unittest.TestCase):
         msg = compact_generation_error("API_KEY_INVALID: check PROXYAPI_KEY")
         self.assertNotIn("PROXYAPI_KEY", msg)
         self.assertIn("недоступен", msg.lower())
+
+    def test_compact_error_hides_connection_reset(self) -> None:
+        raw = "('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))"
+        msg = compact_generation_error(raw)
+        self.assertNotIn("ConnectionResetError", msg)
+        self.assertNotIn("104", msg)
+        self.assertIn("сбоя связи", msg)
+
+    def test_compact_error_recoverable_mentions_retry_without_charge(self) -> None:
+        msg = compact_generation_error(
+            "('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))",
+            recoverable=True,
+        )
+        self.assertIn("Повторить", msg)
+        self.assertIn("не спишутся", msg)
+
+    def test_compact_error_refunded_network(self) -> None:
+        msg = compact_generation_error(
+            "ConnectionResetError(104, 'Connection reset by peer')",
+            refunded=True,
+        )
+        self.assertIn("Кредиты возвращены", msg)
 
     def test_summary_helper(self) -> None:
         text = user_generation_summary(8, "720x1280", refs_count=2)

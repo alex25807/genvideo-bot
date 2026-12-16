@@ -78,6 +78,14 @@ def telegram_input_ref_dir() -> Path:
     )
 
 
+def telegram_jobs_db_path() -> Path:
+    return resolve_data_path(
+        "TELEGRAM_JOBS_DB_PATH",
+        relative_name="telegram_jobs.db",
+        local_default=BASE_DIR / "telegram_jobs.db",
+    )
+
+
 def ensure_persistent_data_dir() -> Optional[Path]:
     root = persistent_data_dir()
     if root is None:
@@ -94,4 +102,5 @@ def describe_data_paths() -> dict[str, str]:
         "web_tasks_db": str(web_tasks_db_path()),
         "web_output_dir": str(web_output_dir()),
         "telegram_input_ref_dir": str(telegram_input_ref_dir()),
+        "telegram_jobs_db": str(telegram_jobs_db_path()),
     }
