@@ -57,19 +57,28 @@ from services import (
     stub_provider_message,
     validate_generation_params,
 )
+from paths import (
+    BASE_DIR,
+    billing_db_path,
+    describe_data_paths,
+    ensure_persistent_data_dir,
+    web_output_dir,
+    web_tasks_db_path,
+)
 from sora_client import SoraError
+from sqlite_util import connect_sqlite
 from veo_client import resolve_video_model
 
 load_dotenv()
+ensure_persistent_data_dir()
 
-BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = Path(os.getenv("WEB_OUTPUT_DIR", str(BASE_DIR / "web_videos")))
-OUTPUT_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR = web_output_dir()
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 INPUT_REF_DIR = OUTPUT_DIR / "_input_refs"
-INPUT_REF_DIR.mkdir(exist_ok=True)
-DB_PATH = Path(os.getenv("WEB_TASKS_DB_PATH", str(BASE_DIR / "web_tasks.db")))
+INPUT_REF_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = web_tasks_db_path()
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-BILLING_DB_PATH = Path(os.getenv("BILLING_DB_PATH", str(BASE_DIR / "billing.db")))
+BILLING_DB_PATH = billing_db_path()
 BILLING_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 WEB_DEFAULT_CREDITS = int(os.getenv("DEFAULT_NEW_CHAT_CREDITS", "20"))
 TRIAL_ENABLED = (os.getenv("TRIAL_ENABLED") or "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -296,9 +305,7 @@ def _refresh_payment_state(payment: dict) -> dict:
 
 
 def _db_connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_sqlite(DB_PATH)
 
 
 def _db_init() -> None:
@@ -847,7 +854,7 @@ def _health_snapshot() -> dict:
         checks["tasks_db"] = {"ok": False, "error": str(exc)}
 
     try:
-        with sqlite3.connect(BILLING_DB_PATH) as conn:
+        with connect_sqlite(BILLING_DB_PATH) as conn:
             conn.execute("SELECT 1").fetchone()
         checks["billing_db"] = {"ok": True}
     except Exception as exc:
@@ -859,7 +866,15 @@ def _health_snapshot() -> dict:
     except Exception as exc:
         checks["providers"] = {"ok": False, "error": str(exc)}
 
-    checks["config"] = {"ok": True, "has_proxyapi_key": bool(os.getenv("PROXYAPI_KEY"))}
+    data_paths = describe_data_paths()
+    checks["config"] = {
+        "ok": True,
+        "has_proxyapi_key": bool(os.getenv("PROXYAPI_KEY")),
+        "data_dir": data_paths["data_dir"] or None,
+        "billing_db": data_paths["billing_db"],
+        "web_tasks_db": data_paths["web_tasks_db"],
+        "web_output_dir": data_paths["web_output_dir"],
+    }
 
     overall_ok = all(v.get("ok", False) for v in checks.values())
     return {
@@ -1889,4 +1904,5 @@ if __name__ == "__main__":
     _db_init()
     debug_raw = (os.getenv("WEB_DEBUG") or "0").strip().lower()
     debug_enabled = debug_raw in {"1", "true", "yes", "on"}
-    app.run(host="0.0.0.0", port=5000, debug=debug_enabled)
+    port_raw = (os.getenv("PORT") or "5000").strip() or "5000"
+    app.run(host="0.0.0.0", port=int(port_raw), debug=debug_enabled)

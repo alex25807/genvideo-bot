@@ -4,12 +4,14 @@ services:
   web:
     build: .
     container_name: video-web
-    command: gunicorn -w 2 -b 0.0.0.0:5000 app:app
+    # Раздельный web-сервис (локально). На Railway используйте python entrypoint.py.
+    command: sh -c 'exec gunicorn -w $${GUNICORN_WORKERS:-2} -b 0.0.0.0:$${PORT:-5000} app:app'
     ports:
       - "5000:5000"
     env_file:
       - .env
     environment:
+      - PORT=5000
       - WEB_TASKS_DB_PATH=/app/data/web_tasks.db
       - WEB_OUTPUT_DIR=/app/data/web_videos
       - BILLING_DB_PATH=/app/billing/billing.db
@@ -26,6 +28,7 @@ services:
       - .env
     environment:
       - BILLING_DB_PATH=/app/billing/billing.db
+      - TELEGRAM_INPUT_REF_DIR=/app/billing/telegram_input_refs
     volumes:
       - billing_data:/app/billing
     restart: unless-stopped

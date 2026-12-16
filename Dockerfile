@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PORT=5000
 
 WORKDIR /app
 
@@ -13,5 +14,6 @@ COPY . /app
 
 EXPOSE 5000
 
-# По умолчанию запускаем web, для бота команда переопределяется в docker-compose.
-CMD ["gunicorn", "-w", "2", "-b", "0.0.0.0:5000", "app:app"]
+# По умолчанию web+bot в одном процессе-супервизоре (Railway Volume на /data).
+# docker-compose переопределяет command для раздельных сервисов web и bot.
+CMD ["python", "entrypoint.py"]

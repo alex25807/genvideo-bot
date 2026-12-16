@@ -55,7 +55,7 @@ PROXYAPI_VIDEO_MODEL=google/veo-3.1-fast
 VEO31_PRICE_PER_SECOND_RUB=11.58
 
 DEFAULT_NEW_CHAT_CREDITS=20
-CREDITS_DB_PATH=credits_db.json
+BILLING_DB_PATH=billing.db
 ```
 
 ### Режим `main.py` (CLI + уведомления в Telegram)
@@ -83,6 +83,12 @@ python run_mvp.py
 ```
 
 На Windows можно запустить `run_mvp.bat` из корня проекта.
+
+Production-вариант той же схемы (gunicorn на `$PORT`, fallback 5000; если один процесс падает — останавливается и второй):
+
+```bash
+python entrypoint.py
+```
 
 Если бот «молчит», а сайт открывается — проверьте доступ к Telegram API:
 
@@ -115,7 +121,7 @@ python main.py --prompt "Закат над океаном" --seconds 4 --telegra
 python app.py
 ```
 
-После запуска открой `http://localhost:5000`.
+После запуска открой `http://localhost:5000` (или порт из `$PORT`).
 
 Авто-очистка для веб-задач настраивается через `.env`:
 
@@ -180,7 +186,8 @@ TRIAL_FREE_GENERATIONS=3
 
 - можно запускать только бот,
 - можно запускать только веб,
-- можно запускать оба одновременно в разных процессах/терминалах.
+- можно запускать оба одновременно в разных процессах/терминалах,
+- на Railway рекомендуется один сервис через `python entrypoint.py` (общий Volume).
 
 ## Docker (web + bot)
 
@@ -205,6 +212,104 @@ docker compose logs -f bot
 
 Важно: `web` и `bot` должны использовать общий `BILLING_DB_PATH` (в `docker-compose.yml` это уже настроено через общий volume `billing_data`).
 
+Режим «как на Railway» (один контейнер, web+bot, данные в `/data`):
+
+```bash
+docker build -t video-generator .
+docker run --env-file .env -e PORT=5000 -e DATA_DIR=/data \
+  -v video-data:/data -p 5000:5000 video-generator
+```
+
+## Deploy на Railway (рекомендуемый способ)
+
+Railway Volume можно примонтировать **только к одному сервису**. Web и bot делят `billing.db`, поэтому запускайте их **в одном сервисе**.
+
+### 1. Один сервис, не два
+
+Если раньше были отдельные сервисы `web` и `bot` — оставьте один (например `web`) и удалите/остановите второй. Новый деплой: один сервис из этого репозитория (Dockerfile уже запускает `python entrypoint.py`).
+
+### 2. Volume
+
+В сервисе: **Settings → Volumes → Add Volume**.
+
+- Mount path: **`/data`** (обязательно этот путь)
+- Railway выставит `RAILWAY_VOLUME_MOUNT_PATH=/data`
+
+После добавления Volume сервис перезапустится. Данные в `/data` переживают redeploy; без Volume SQLite и видео живут в эфемерной файловой системе контейнера и пропадают при каждом деплое.
+
+### 3. Start command
+
+Если используется Dockerfile из репозитория, **Start Command можно не задавать** — в образе:
+
+```text
+python entrypoint.py
+```
+
+Супервизор стартует gunicorn и `telegram_bot.py` и **завершается, если падает любой из них** (Railway тогда перезапустит сервис).
+
+Если Start Command задаёте вручную (Nixpacks / override):
+
+```text
+python entrypoint.py
+```
+
+Не ставьте только `gunicorn ...` или только `python telegram_bot.py` — тогда второй процесс не запустится, а Volume всё равно один.
+
+gunicorn слушает **`$PORT`** (Railway задаёт сам), fallback `5000`.
+
+### 4. Переменные окружения
+
+Минимум:
+
+```env
+PROXYAPI_KEY=...
+TELEGRAM_BOT_TOKEN=...
+WEB_ADMIN_TOKEN=...
+APP_BASE_URL=https://your-service.up.railway.app
+```
+
+Пути к данным **можно не задавать**, если Volume смонтирован в `/data`. Тогда по умолчанию:
+
+| Файл / каталог | Путь |
+| --- | --- |
+| Биллинг (кредиты, токены, ledger, платежи) | `/data/billing.db` |
+| Задачи web | `/data/web_tasks.db` |
+| Сгенерированные видео | `/data/web_videos` |
+| Референс-фото Telegram | `/data/telegram_input_refs` |
+
+Явно то же самое (если хотите зафиксировать):
+
+```env
+DATA_DIR=/data
+# или по отдельности:
+# BILLING_DB_PATH=/data/billing.db
+# WEB_TASKS_DB_PATH=/data/web_tasks.db
+# WEB_OUTPUT_DIR=/data/web_videos
+# TELEGRAM_INPUT_REF_DIR=/data/telegram_input_refs
+```
+
+`DATA_DIR` имеет приоритет над `RAILWAY_VOLUME_MOUNT_PATH`. Любой явный `*_PATH` / `WEB_OUTPUT_DIR` / `TELEGRAM_INPUT_REF_DIR` имеет приоритет над `DATA_DIR`.
+
+Опционально:
+
+```env
+PORT=5000
+GUNICORN_WORKERS=2
+SQLITE_TIMEOUT_SEC=30
+```
+
+`GUNICORN_WORKERS=1` — самый консервативный режим для SQLite. По умолчанию `2`: включены WAL, `busy_timeout` и транзакции `BEGIN IMMEDIATE` в биллинге, чтобы два worker'а gunicorn и процесс бота могли писать в одни файлы без потери обновлений баланса.
+
+Проверка: `GET /health` — в `checks.config` должны быть `data_dir=/data` и пути к БД под `/data`.
+
+Если нужно перенести уже существующий `billing.db`, положите файл в Volume (`/data/billing.db`) до/сразу после первого деплоя с диском.
+
+### 5. Два сервиса на Railway (не рекомендуется)
+
+Два сервиса (`gunicorn` и `python telegram_bot.py`) удобны на VPS и в `docker-compose`, где том можно примонтировать к обоим. На Railway один Volume ≠ два сервиса, поэтому **общий `billing.db` так не шарится**.
+
+Имеет смысл только если биллинг не общий (отдельные БД) — для этого проекта это не подходит. Postgres вместо SQLite был бы способом оставить два сервиса, но это отдельная миграция; для текущего масштаба проще один сервис + Volume.
+
 ## Deploy на VPS
 
 Готовые команды: `deploy/vps-commands.md`  
@@ -212,17 +317,13 @@ docker compose logs -f bot
 
 ## Railway или VPS?
 
-Если у тебя уже есть два деплоя на Railway, для текущего проекта обычно лучше начать с Railway:
-
-- быстрее выкатка и меньше DevOps-рутины;
-- легко разделить на 2 сервиса: `web` и `bot`;
-- удобно управлять env-переменными.
+Railway удобен для быстрого деплоя, если web и bot крутятся **в одном сервисе** с Volume на `/data` (см. раздел выше). Два Railway-сервиса не смогут делить SQLite.
 
 Когда переходить на VPS:
 
 - нужен жесткий контроль затрат;
-- нужен полный контроль над persistent storage;
-- рост нагрузки и потребность в более тонкой оптимизации.
+- нужны два независимых systemd-процесса на общей ФС (это уже есть в `deploy/`);
+- рост нагрузки, когда SQLite + несколько писателей станет узким местом.
 
 ## Как считается списание кредитов
 
@@ -234,7 +335,7 @@ docker compose logs -f bot
 
 ## Единый биллинг (bot + web)
 
-Биллинг хранится в SQLite `billing.db` (`BILLING_DB_PATH`).
+Биллинг хранится в SQLite `billing.db` (`BILLING_DB_PATH`, на Railway по умолчанию `/data/billing.db`).
 
 - В Telegram пользователь идентифицируется по `chat_id`.
 - В web пользователь идентифицируется по `client_token`.

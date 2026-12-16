@@ -33,6 +33,7 @@ nano .env
 - `TELEGRAM_ADMIN_CHAT_IDS`
 - `BILLING_DB_PATH` (например `/opt/video-generator/billing.db`)
 - `WEB_ADMIN_TOKEN`
+- либо общий `DATA_DIR=/opt/video-generator/data` вместо отдельных путей
 
 ## 4) systemd units
 

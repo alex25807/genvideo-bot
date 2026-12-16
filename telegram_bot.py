@@ -52,6 +52,11 @@ from services import (
     stub_provider_message,
     validate_generation_params,
 )
+from paths import (
+    billing_db_path as resolve_billing_db_path,
+    ensure_persistent_data_dir,
+    telegram_input_ref_dir as resolve_telegram_input_ref_dir,
+)
 from sora_client import SoraClient, SoraError
 from telegram_integration import make_telegram_progress_callback
 from veo_client import resolve_video_model
@@ -546,9 +551,10 @@ def main() -> None:
     )
     trial_enabled = (os.getenv("TRIAL_ENABLED") or "0").strip().lower() in {"1", "true", "yes", "on"}
     trial_free_generations = int(os.getenv("TRIAL_FREE_GENERATIONS", "3"))
-    billing_db_path = Path(os.getenv("BILLING_DB_PATH", os.getenv("CREDITS_DB_PATH", "billing.db")))
+    ensure_persistent_data_dir()
+    billing_db_path = resolve_billing_db_path()
     default_new_chat_credits = int(os.getenv("DEFAULT_NEW_CHAT_CREDITS", "20"))
-    input_ref_dir = Path(os.getenv("TELEGRAM_INPUT_REF_DIR", "telegram_input_refs"))
+    input_ref_dir = resolve_telegram_input_ref_dir()
     input_ref_dir.mkdir(parents=True, exist_ok=True)
     payment_packages = parse_payment_packages()
     tbank_terminal_key = (os.getenv("TBANK_TERMINAL_KEY") or "").strip()
